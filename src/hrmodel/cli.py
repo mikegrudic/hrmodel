@@ -58,8 +58,8 @@ def parse(argv=None):
             p.add_argument("--surface", choices=SURFACES, default="road", help="road, trail (trail and ultra) or both")
             p.add_argument("--grade-half-m", type=float, default=GRADE_HALF_M, metavar="M",
                            help=f"grade is the altitude slope over +-M meters (default {GRADE_HALF_M:g})")
-            p.add_argument("--speed", choices=SPEEDS, default="watch",
-                           help=f"watch: the recorded speed; distance: distance over +-{SPEED_HALF_S:g} s, without the watch's lag")
+            p.add_argument("--speed", choices=SPEEDS, default="distance",
+                           help=f"distance (default): distance over +-{SPEED_HALF_S:g} s; watch: the recorded speed, which lags grade")
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
             p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")

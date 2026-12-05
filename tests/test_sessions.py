@@ -1,4 +1,5 @@
 import os
+from functools import partial
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -146,8 +147,8 @@ def test_speed_from_distance(tmp_path, monkeypatch):
             "enhanced_altitude": np.full(n, 100.0)}
     summary = dict(sport="running", sub_sport="generic", start_time=T0, total_timer_time=n, avg_heart_rate=140)
     monkeypatch.setattr(S, "decode", lambda path: (summary, cols))
-    w = S.load_run(tmp_path / "5_ACTIVITY.fit")
-    dist = S.load_run(tmp_path / "5_ACTIVITY.fit", speed="distance")
+    w = S.load_run(tmp_path / "5_ACTIVITY.fit", speed="watch")
+    dist = S.load_run(tmp_path / "5_ACTIVITY.fit")
     assert w.speed == "watch" and dist.speed == "distance"
     assert np.allclose(dist.channels["v"][50:250], w.channels["v"][50:250])  # steady pace: the sources agree
 
@@ -203,7 +204,7 @@ def golden(sport):
 @pytest.mark.parametrize("sport", ["run", "ride"])
 def test_loader_matches_legacy(sport):
     z = golden(sport)
-    load = S.load_run if sport == "run" else S.load_ride
+    load = partial(S.load_run, speed="watch") if sport == "run" else S.load_ride  # the legacy script's speed
     chans = ("v", "g") if sport == "run" else ("w", "cad")
     for i, name in enumerate(z["files"]):
         s = load(LOCAL / "model_fit" / str(name))

@@ -182,12 +182,12 @@ def distance_speed(t, d, half_s=SPEED_HALF_S):
     return np.where((span > 0) & (span <= 2 * n * step + 4), v, np.nan)
 
 
-def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M, speed="watch"):
+def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M, speed="distance"):
     """Run with speed v (m/s) and grade g (%): the least-squares slope of barometric altitude against
     distance over +-grade_half_m meters. The cache holds decoded records only, so any window can reuse it.
 
-    speed="watch" takes v from the watch's speed, which lags by a few seconds; "distance" takes it from
-    distance_speed(), keeping the watch's value across recording gaps."""
+    speed="distance" takes v from distance_speed(), keeping the watch's value across recording gaps;
+    "watch" takes the watch's recorded speed, which lags grade by a few seconds."""
     if not grade_half_m > 0:
         raise ValueError(f"grade_half_m must be positive, not {grade_half_m!r}")
     if speed not in SPEEDS:
