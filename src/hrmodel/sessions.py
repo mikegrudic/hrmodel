@@ -24,7 +24,8 @@ class Session:
 
     dt is the step from the previous record (0 at a reset), gap the length of the pause before a reset
     (0 elsewhere). channels holds the model inputs: v, g (m/s, grade %) for runs; w, cad (W, rpm) for rides.
-    seg numbers the segments that get their own baseline (all zeros unless split).
+    seg numbers the segments that get their own baseline (all zeros unless split). grade_half_m is the
+    half-width (m) of the window g was computed over, for runs loaded from FIT files.
     """
 
     id: str
@@ -38,6 +39,7 @@ class Session:
     hr: np.ndarray
     channels: dict[str, np.ndarray]
     seg: np.ndarray = field(default=None)
+    grade_half_m: float | None = None
 
     def __post_init__(self):
         if self.seg is None:
@@ -160,8 +162,11 @@ def _col(cols, k):
     return cols[k].copy() if k in cols else np.full(n, np.nan)
 
 
-def load_run(path, cache_dir=None):
-    """Run with speed v (m/s) and grade g (%) from barometric altitude against distance."""
+def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M):
+    """Run with speed v (m/s) and grade g (%): the least-squares slope of barometric altitude against
+    distance over +-grade_half_m meters. The cache holds decoded records only, so any window can reuse it."""
+    if not grade_half_m > 0:
+        raise ValueError(f"grade_half_m must be positive, not {grade_half_m!r}")
     summary, cols = decode_cached(path, cache_dir)
     hr = _col(cols, "heart_rate")
     v = np.nan_to_num(_col(cols, "enhanced_speed"))
@@ -171,8 +176,10 @@ def load_run(path, cache_dir=None):
     if not ok.any():
         raise ValueError(f"{path}: no altitude, so no grade")
     a = np.interp(np.arange(len(a)), np.flatnonzero(ok), a[ok])
-    g = centered_slope(d, a, GRADE_HALF_M)
-    return make_session(cols["timestamp"], hr, {"v": v, "g": g}, **_meta(path, summary))
+    g = centered_slope(d, a, grade_half_m)
+    s = make_session(cols["timestamp"], hr, {"v": v, "g": g}, **_meta(path, summary))
+    s.grade_half_m = float(grade_half_m)
+    return s
 
 
 def load_ride(path, cache_dir=None):

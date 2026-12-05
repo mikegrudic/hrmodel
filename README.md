@@ -52,6 +52,7 @@ Runs without altitude are skipped.
 | Option | Effect |
 |---|---|
 | `--robust` | Soft-L1 loss, for wrist HR with glitches |
+| `--grade-half-m M` | Grade is the altitude slope over ±M meters (default 20; runs) |
 | `--no-slow` | Switches off the slow stage |
 | `--cad-form quad\|cubic\|none` | Cadence term shape (rides) |
 | `--threshold` | Fits p_d (rides) |

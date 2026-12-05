@@ -110,6 +110,27 @@ def test_load_run_and_ride_cleaning(tmp_path, monkeypatch):
         S.load_run(tmp_path / "3_ACTIVITY.fit")
 
 
+def test_grade_window(tmp_path, monkeypatch):
+    summary, cols = fake_decode()
+    cols["enhanced_altitude"] = 100 + 5 * np.sin(cols["distance"] / 20)  # ~125 m hills: a 100 m window flattens them
+    monkeypatch.setattr(S, "decode", lambda path: (summary, cols))
+    src = tmp_path / "4_ACTIVITY.fit"
+    src.write_bytes(b"x")
+    cache = tmp_path / "cache"
+    default = S.load_run(src, cache)
+    wide = S.load_run(src, cache, grade_half_m=100.0)  # same cache entry, different window
+    d, a = cols["distance"], cols["enhanced_altitude"]
+    assert default.grade_half_m == S.GRADE_HALF_M and wide.grade_half_m == 100.0
+    assert np.array_equal(default.channels["g"], S.centered_slope(d, a, S.GRADE_HALF_M))
+    assert np.array_equal(wide.channels["g"], S.centered_slope(d, a, 100.0))
+    mid = slice(100, -100)  # away from the ends, where the window is cut short
+    assert np.abs(wide.channels["g"][mid]).max() < 0.5 * np.abs(default.channels["g"][mid]).max()
+    assert S.split_segments(wide, 120).grade_half_m == 100.0
+    assert S.load_ride(src).grade_half_m is None
+    with pytest.raises(ValueError, match="positive"):
+        S.load_run(src, grade_half_m=0)
+
+
 def summary(id, days, sub="generic", minutes=30, hr=140, alt=True, sport="running"):
     return S.Summary(f"{id}.fit", id, T0 + timedelta(days=days), sport, sub, 60 * minutes, hr, alt)
 
