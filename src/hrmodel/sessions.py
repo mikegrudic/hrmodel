@@ -13,6 +13,8 @@ from .fit_decode import decode
 
 GAP_S = 30.0  # a timestamp gap longer than this restarts the HR state (smart recording leaves 3-15 s gaps)
 GRADE_HALF_M = 20.0  # grade is the altitude-vs-distance slope over +-this distance
+SPEED_HALF_S = 2.0  # speed="distance": centred difference of distance over +-this many seconds
+SPEEDS = ("watch", "distance")
 FLAT_HR_S = 90.0  # identical HR for longer than this is a stuck strap
 ROAD = ("generic",)
 RUN_ALL = ("generic", "trail", "ultra", "67")  # 67: ultra in newer FIT profiles
@@ -24,8 +26,8 @@ class Session:
 
     dt is the step from the previous record (0 at a reset), gap the length of the pause before a reset
     (0 elsewhere). channels holds the model inputs: v, g (m/s, grade %) for runs; w, cad (W, rpm) for rides.
-    seg numbers the segments that get their own baseline (all zeros unless split). grade_half_m is the
-    half-width (m) of the window g was computed over, for runs loaded from FIT files.
+    seg numbers the segments that get their own baseline (all zeros unless split). For runs loaded from FIT
+    files, grade_half_m is the half-width (m) of the window g was computed over and speed the source of v.
     """
 
     id: str
@@ -40,6 +42,7 @@ class Session:
     channels: dict[str, np.ndarray]
     seg: np.ndarray = field(default=None)
     grade_half_m: float | None = None
+    speed: str | None = None
 
     def __post_init__(self):
         if self.seg is None:
@@ -162,11 +165,33 @@ def _col(cols, k):
     return cols[k].copy() if k in cols else np.full(n, np.nan)
 
 
-def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M):
+def distance_speed(t, d, half_s=SPEED_HALF_S):
+    """Centred difference of cumulative distance d over +-half_s seconds; nan across recording gaps.
+
+    Unlike the watch's smoothed speed it doesn't lag, so it stays in step with a centred grade."""
+    t, d = np.asarray(t, float), np.asarray(d, float)
+    if len(t) < 2:
+        return np.full(len(t), np.nan)
+    step = np.median(np.diff(t))
+    n = max(1, round(half_s / step)) if step > 0 else 1
+    i = np.arange(len(t))
+    lo, hi = np.maximum(i - n, 0), np.minimum(i + n, len(t) - 1)
+    span = t[hi] - t[lo]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        v = (d[hi] - d[lo]) / span
+    return np.where((span > 0) & (span <= 2 * n * step + 4), v, np.nan)
+
+
+def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M, speed="watch"):
     """Run with speed v (m/s) and grade g (%): the least-squares slope of barometric altitude against
-    distance over +-grade_half_m meters. The cache holds decoded records only, so any window can reuse it."""
+    distance over +-grade_half_m meters. The cache holds decoded records only, so any window can reuse it.
+
+    speed="watch" takes v from the watch's speed, which lags by a few seconds; "distance" takes it from
+    distance_speed(), keeping the watch's value across recording gaps."""
     if not grade_half_m > 0:
         raise ValueError(f"grade_half_m must be positive, not {grade_half_m!r}")
+    if speed not in SPEEDS:
+        raise ValueError(f"speed must be one of {SPEEDS}, not {speed!r}")
     summary, cols = decode_cached(path, cache_dir)
     hr = _col(cols, "heart_rate")
     v = np.nan_to_num(_col(cols, "enhanced_speed"))
@@ -177,8 +202,11 @@ def load_run(path, cache_dir=None, grade_half_m=GRADE_HALF_M):
         raise ValueError(f"{path}: no altitude, so no grade")
     a = np.interp(np.arange(len(a)), np.flatnonzero(ok), a[ok])
     g = centered_slope(d, a, grade_half_m)
+    if speed == "distance":
+        vd = distance_speed(cols["timestamp"], d)
+        v = np.where(np.isfinite(vd), vd, v)
     s = make_session(cols["timestamp"], hr, {"v": v, "g": g}, **_meta(path, summary))
-    s.grade_half_m = float(grade_half_m)
+    s.grade_half_m, s.speed = float(grade_half_m), speed
     return s
 
 

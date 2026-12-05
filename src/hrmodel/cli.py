@@ -20,7 +20,7 @@ import numpy as np
 from . import report
 from .fit import EXP_CUT, bootstrap, cross_validate, fit, grade_curve_table, kernel_weights, scored
 from .models import RidePowerModel, RunGapModel
-from .sessions import GRADE_HALF_M, ROAD, RUN_ALL, load_ride, load_run, select, summarize
+from .sessions import GRADE_HALF_M, ROAD, RUN_ALL, SPEED_HALF_S, SPEEDS, load_ride, load_run, select, summarize
 
 SURFACES = {"road": ROAD, "trail": tuple(s for s in RUN_ALL if s not in ROAD), "both": RUN_ALL}
 DEFAULT_WINDOW = {"run": 91.0, "ride": 120.0}
@@ -58,6 +58,8 @@ def parse(argv=None):
             p.add_argument("--surface", choices=SURFACES, default="road", help="road, trail (trail and ultra) or both")
             p.add_argument("--grade-half-m", type=float, default=GRADE_HALF_M, metavar="M",
                            help=f"grade is the altitude slope over +-M meters (default {GRADE_HALF_M:g})")
+            p.add_argument("--speed", choices=SPEEDS, default="watch",
+                           help=f"watch: the recorded speed; distance: distance over +-{SPEED_HALF_S:g} s, without the watch's lag")
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
             p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")
@@ -97,7 +99,7 @@ def main(argv=None):
 
     chosen = _select(args, until, since)
     if args.kind == "run":
-        sessions = [load_run(s.path, Path(args.cache), args.grade_half_m) for s in chosen]
+        sessions = [load_run(s.path, Path(args.cache), args.grade_half_m, args.speed) for s in chosen]
     else:
         sessions = [load_ride(s.path, Path(args.cache)) for s in chosen]
     w = kernel_weights([s.start for s in sessions], until, kernel, bw)
@@ -135,7 +137,7 @@ def main(argv=None):
             "Sessions": f"{len(sessions)} {args.kind}s, {span_txt}",
             "Weighting": f"{window}; effective number of sessions {f.ess:.1f}",
             "Loss": "soft-L1, 4 bpm scale" if args.robust else "least squares",
-            **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m"} if args.kind == "run" else {}),
+            **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on",
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",
         },
@@ -147,7 +149,7 @@ def main(argv=None):
     if args.kind == "run":
         table = grade_curve_table(model, f.ensemble, sessions, w)
         meta = dict(name=Path(out).name, source=f"hrmodel {version('hrmodel')}", surface=args.surface,
-                    until=until.isoformat(), weighting=window, grade_half_m=args.grade_half_m,
+                    until=until.isoformat(), weighting=window, grade_half_m=args.grade_half_m, speed=args.speed,
                     n_sessions=len(sessions), ess=round(f.ess, 2), a=f.theta[5], b=f.theta[6], c=f.theta[7])
         report.write_gapcurve(f"{out}_gapcurve.dat", table, meta)
         files.append(f"{out}_gapcurve.dat")

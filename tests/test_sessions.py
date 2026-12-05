@@ -131,6 +131,39 @@ def test_grade_window(tmp_path, monkeypatch):
         S.load_run(src, grade_half_m=0)
 
 
+def test_speed_from_distance(tmp_path, monkeypatch):
+    n = 600
+    t = np.arange(n, dtype=float)
+    true = np.where(t < 300, 3.0, 4.0)  # pace step at t = 300
+    d = np.r_[0, np.cumsum(true[:-1])]
+    watch = np.empty(n)  # a causally smoothed speed, as the watch records it
+    watch[0] = true[0]
+    for i in range(1, n):
+        watch[i] = watch[i - 1] + (true[i] - watch[i - 1]) / 5
+    ts = T0.timestamp() + t
+    ts[450:] += 60  # a recording gap
+    cols = {"timestamp": ts, "heart_rate": np.full(n, 140.0), "enhanced_speed": watch, "distance": d,
+            "enhanced_altitude": np.full(n, 100.0)}
+    summary = dict(sport="running", sub_sport="generic", start_time=T0, total_timer_time=n, avg_heart_rate=140)
+    monkeypatch.setattr(S, "decode", lambda path: (summary, cols))
+    w = S.load_run(tmp_path / "5_ACTIVITY.fit")
+    dist = S.load_run(tmp_path / "5_ACTIVITY.fit", speed="distance")
+    assert w.speed == "watch" and dist.speed == "distance"
+    assert np.allclose(dist.channels["v"][50:250], w.channels["v"][50:250])  # steady pace: the sources agree
+
+    def crossing(v):
+        return np.flatnonzero(v[:450] >= 3.5)[0]
+
+    assert crossing(dist.channels["v"]) == 300  # centred: no lag
+    assert crossing(w.channels["v"]) >= 303
+    gap = slice(448, 452)  # windows that straddle the gap fall back to the watch
+    assert np.array_equal(dist.channels["v"][gap], watch[gap])
+    assert np.allclose(dist.channels["v"][460:590], 4.0)
+    assert S.split_segments(dist, 120).speed == "distance"
+    with pytest.raises(ValueError, match="speed"):
+        S.load_run(tmp_path / "5_ACTIVITY.fit", speed="gps")
+
+
 def summary(id, days, sub="generic", minutes=30, hr=140, alt=True, sport="running"):
     return S.Summary(f"{id}.fit", id, T0 + timedelta(days=days), sport, sub, 60 * minutes, hr, alt)
 
