@@ -15,6 +15,10 @@ GAP_S = 30.0  # a timestamp gap longer than this restarts the HR state (smart re
 GRADE_HALF_M = 20.0  # grade is the altitude-vs-distance slope over +-this distance
 SPEED_HALF_S = 2.0  # speed="distance": centred difference of distance over +-this many seconds
 SPEEDS = ("watch", "distance")
+# Garmin record fields with no fitparse name. heart_rate is whichever HR source the watch used.
+STRAP_HR = "unknown_144"  # chest-strap HR, bpm
+WRIST_HR = "unknown_136"  # wrist (optical) HR, bpm
+BREATHING = "unknown_108"  # breathing rate from the strap, breaths/min x 100
 FLAT_HR_S = 90.0  # identical HR for longer than this is a stuck strap
 ROAD = ("generic",)
 RUN_ALL = ("generic", "trail", "ultra", "67")  # 67: ultra in newer FIT profiles
@@ -241,6 +245,19 @@ class Summary:
     timer_s: float
     avg_hr: float | None
     has_altitude: bool
+    strap_frac: float | None = None  # share of HR records with a chest-strap reading; None: source not recorded
+
+
+def strap_fraction(cols):
+    """Share of the records with a heart rate that also carry a chest-strap reading. None when the file
+    records neither the strap nor the wrist HR, as in older and non-Garmin files."""
+    if STRAP_HR not in cols and WRIST_HR not in cols:
+        return None
+    has_hr = np.isfinite(cols.get("heart_rate", np.full(len(cols["timestamp"]), np.nan)))
+    if not has_hr.any():
+        return None
+    strap = cols.get(STRAP_HR)
+    return 0.0 if strap is None else float(np.isfinite(strap[has_hr]).mean())
 
 
 def summarize(path, cache_dir=None):
@@ -255,6 +272,7 @@ def summarize(path, cache_dir=None):
         timer_s=float(summary["total_timer_time"] or 0.0),
         avg_hr=summary["avg_heart_rate"],
         has_altitude=bool(alt is not None and np.isfinite(alt).any()),
+        strap_frac=strap_fraction(cols),
     )
 
 
@@ -268,10 +286,12 @@ def select(
     min_minutes=15.0,
     need_hr=False,
     need_altitude=False,
+    min_strap_frac=None,
     exclude=(),
 ):
     """Summaries with since <= start < until (either may be None), sport and sub_sport in the given sets
     (None: any), at least min_minutes of timer time, and optionally an average HR and altitude; oldest first.
+    min_strap_frac keeps only sessions with at least that share of chest-strap HR, leaving out unknown ones.
 
     Road runs for a GAP fit: sub_sports=ROAD, need_hr=True, need_altitude=True."""
     since = None if since is None else to_seconds(since)[0]
@@ -286,6 +306,8 @@ def select(
         if (sports is not None and s.sport not in sports) or (sub_sports is not None and s.sub_sport not in sub_sports):
             continue
         if s.timer_s < 60 * min_minutes or (need_hr and not s.avg_hr) or (need_altitude and not s.has_altitude):
+            continue
+        if min_strap_frac is not None and (s.strap_frac is None or s.strap_frac < min_strap_frac):
             continue
         out.append(s)
     return sorted(out, key=lambda s: s.start)

@@ -165,8 +165,8 @@ def test_speed_from_distance(tmp_path, monkeypatch):
         S.load_run(tmp_path / "5_ACTIVITY.fit", speed="gps")
 
 
-def summary(id, days, sub="generic", minutes=30, hr=140, alt=True, sport="running"):
-    return S.Summary(f"{id}.fit", id, T0 + timedelta(days=days), sport, sub, 60 * minutes, hr, alt)
+def summary(id, days, sub="generic", minutes=30, hr=140, alt=True, sport="running", strap=None):
+    return S.Summary(f"{id}.fit", id, T0 + timedelta(days=days), sport, sub, 60 * minutes, hr, alt, strap)
 
 
 def test_select():
@@ -188,6 +188,24 @@ def test_select():
     assert [x.id for x in S.select(xs, sports=("cycling",))] == ["g"]
     assert [x.id for x in S.select(xs, until=T0)] == ["f", "g", "e", "d", "b"]  # until is exclusive
     assert [x.id for x in S.select(xs, since=T0, exclude={"a"})] == []
+
+
+def test_strap_fraction(tmp_path, monkeypatch):
+    meta, cols = fake_decode()
+    n = len(cols["timestamp"])
+    assert S.strap_fraction(cols) is None  # source not recorded
+    cols[S.WRIST_HR] = cols["heart_rate"].copy()
+    assert S.strap_fraction(cols) == 0.0  # wrist only
+    cols[S.STRAP_HR] = np.where(np.arange(n) < 450, cols["heart_rate"], np.nan)
+    cols["heart_rate"][:100] = np.nan  # records without HR don't count
+    assert S.strap_fraction(cols) == pytest.approx(350 / 500)
+    monkeypatch.setattr(S, "decode", lambda path: (meta, cols))
+    assert S.summarize(tmp_path / "6_ACTIVITY.fit").strap_frac == pytest.approx(0.7)
+
+    xs = [summary(str(i), -i, strap=f) for i, f in enumerate([None, 0.0, 0.5, 0.99, 1.0])]
+    assert len(S.select(xs)) == 5
+    assert sorted(x.id for x in S.select(xs, min_strap_frac=0.9)) == ["3", "4"]
+    assert sorted(x.id for x in S.select(xs, min_strap_frac=0.0)) == ["1", "2", "3", "4"]  # unknown left out
 
 
 # --- against the legacy scripts (private data) --------------------------------------------------------------
