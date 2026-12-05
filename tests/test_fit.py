@@ -1,0 +1,394 @@
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hrmodel.fit import (
+    Ensemble,
+    Fit,
+    baselines,
+    bootstrap,
+    cross_validate,
+    fit,
+    grade_curve_table,
+    jackknife,
+    kernel_weights,
+    rolling,
+    weighted_median,
+)
+from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel
+from hrmodel.sessions import load_ride, load_run, make_session, split_segments
+
+LOCAL = Path(__file__).resolve().parent / "local"
+RUN = RunGapModel()
+TRUE = np.array([12.0, 45.0, 0.02, 2.3, 700.0, 4.0, 15.0, 14.0])
+T0 = datetime(2026, 1, 1, 7, tzinfo=UTC)
+NO_SLOW = {"d": 0.0, "p_d": 2.5, "tau_w": 600.0}
+TRUE_SLOW = {"d": TRUE[2], "p_d": TRUE[3], "tau_w": TRUE[4]}  # fewer free parameters, no multistart
+
+
+def synth_runs(n, seed, minutes=45, noise=0.5, scatter_a=0.0, scatter_k=0.0, phi=0.0, step_s=None):
+    """Runs simulated from the model at TRUE: piecewise-constant speed over rolling hills, baselines ~ N(100, 5),
+    noise AR(1) with coefficient phi and sd noise. scatter_*: per-session sd of a and k. step_s: the baseline
+    rises 10 bpm at this time. Returns (sessions, true baselines)."""
+    rng = np.random.default_rng(seed)
+    out, hs = [], []
+    for i in range(n):
+        t = np.arange(minutes * 60, dtype=float)
+        ph = rng.uniform(0, 2 * np.pi, 2)
+        g = 7 * np.sin(2 * np.pi * t / 900 + ph[0]) + 3 * np.sin(2 * np.pi * t / 240 + ph[1])
+        v = np.empty_like(t)
+        j = 0
+        while j < len(t):
+            L = rng.integers(120, 420)
+            v[j : j + L] = rng.uniform(2.0, 3.8)
+            j += L
+        h = rng.normal(100, 5)
+        th = TRUE.copy()
+        th[0] += scatter_k * rng.standard_normal()
+        th[5] += scatter_a * rng.standard_normal()
+        hr = np.full(len(t), np.nan)
+        hr[0] = 120.0
+        s = make_session(t, hr, {"v": v, "g": g}, id=f"r{i}", start=T0 + timedelta(days=i))
+        hb = np.full(len(t), h) if step_s is None else np.where(t < step_s, h, h + 10)
+        e = np.empty(len(t))
+        e[0] = rng.standard_normal()
+        xi = rng.standard_normal(len(t))
+        for k in range(1, len(t)):
+            e[k] = phi * e[k - 1] + np.sqrt(1 - phi**2) * xi[k]
+        s.hr = RUN.predict(th, hb, s) + noise * e
+        s.hr[0] = 120.0
+        s.hr[rng.integers(0, len(t), 20)] = np.nan  # dropouts
+        out.append(s)
+        hs.append(h)
+    return out, np.array(hs)
+
+
+@pytest.fixture(scope="module")
+def data():
+    return synth_runs(8, 0)
+
+
+@pytest.fixture(scope="module")
+def base(data):
+    return fit(RUN, data[0])
+
+
+def test_parameter_recovery(data, base):
+    assert np.allclose(base.theta, TRUE, rtol=0.08)
+    assert np.allclose(np.concatenate(base.h), data[1], atol=0.3)
+    assert base.free == RUN.names and base.n_sessions == 8 and base.ess == 8
+    assert np.all(base.rms < 1.0)  # noise sd 0.5
+
+
+def test_zero_one_weights_equal_subset(data):
+    ss = data[0][:5]
+    w = np.array([1.0, 0.0, 1.0, 1.0, 0.0])
+    a = fit(RUN, ss, w, fix=NO_SLOW)
+    b = fit(RUN, [ss[0], ss[2], ss[3]], fix=NO_SLOW)
+    assert np.array_equal(a.theta, b.theta) and a.cost == b.cost
+    assert a.session_ids == ["r0", "r2", "r3"] and list(a.index) == [0, 2, 3]
+
+
+@pytest.mark.parametrize("robust", [False, True])
+def test_integer_weights_equal_duplicates_objective(data, robust):
+    """At fixed theta the objective is convex in the baselines and is solved exactly, so this compares the
+    weighted and duplicated objectives themselves."""
+    ss = data[0][:3]
+    fix = dict(zip(RUN.names, TRUE * 1.05))  # off the truth, so robust residuals are not all small
+    a = fit(RUN, ss, [2.0, 1.0, 3.0], fix=fix, robust=robust)
+    b = fit(RUN, [ss[0], ss[0], ss[1], ss[2], ss[2], ss[2]], fix=fix, robust=robust)
+    assert a.cost == pytest.approx(b.cost, rel=1e-9)
+    assert np.allclose(np.concatenate(a.h), np.concatenate(b.h)[[0, 2, 3]], atol=1e-6)
+
+
+def test_integer_weights_equal_duplicates_fit(data):
+    ss = data[0][:3]
+    a = fit(RUN, ss, [2.0, 1.0, 3.0], fix=NO_SLOW)
+    b = fit(RUN, [ss[0], ss[0], ss[1], ss[2], ss[2], ss[2]], fix=NO_SLOW)
+    assert np.allclose(a.theta, b.theta, rtol=1e-3)
+    assert a.h_typ == np.median(np.repeat(np.concatenate(a.h), [2, 1, 3]))
+
+
+def test_weighted_median_matches_repeats():
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        x = rng.normal(size=7)
+        w = rng.integers(1, 4, 7)
+        assert weighted_median(x, w) == np.median(np.repeat(x, w))
+
+
+def test_fix_pins_parameters(data):
+    f = fit(RUN, data[0][:3], fix=NO_SLOW)
+    assert f.theta[2] == 0.0 and f.theta[3] == 2.5 and f.theta[4] == 600.0
+    assert f.free == ("k", "tau", "a", "b", "c")
+    with pytest.raises(ValueError, match="unknown"):
+        fit(RUN, data[0][:3], fix={"q": 1.0})
+
+
+def test_baselines_reproduce_fit(data, base):
+    h = baselines(RUN, base.theta, data[0])
+    assert np.allclose(np.concatenate(h), np.concatenate(base.h), atol=0.01)
+
+
+def test_segment_baselines_recover_a_step():
+    (s,), (h,) = synth_runs(1, 5, minutes=180, step_s=5400.0)
+    s = split_segments(s, 5400.0)
+    (hs,) = baselines(RUN, TRUE, [s])
+    assert np.allclose(hs, [h, h + 10], atol=0.3)
+    # the step also comes out of a joint fit next to unsplit sessions
+    others, _ = synth_runs(3, 6)
+    f = fit(RUN, [s, *others], fix=TRUE_SLOW)
+    assert f.h[0][1] - f.h[0][0] == pytest.approx(10.0, abs=0.3)
+
+
+def test_cross_validate(data):
+    err, preds = cross_validate(RUN, data[0][:6], fix=TRUE_SLOW)
+    assert len(preds) == 6 and all(np.all(np.isfinite(p)) for p in preds)
+    assert np.sqrt(np.mean(err**2)) < 1.0
+
+
+def test_kernel_weights():
+    at = T0 + timedelta(days=10)
+    dates = [T0 + timedelta(days=d) for d in (-1, 0, 5, 9.5, 10, 11)]
+    assert list(kernel_weights(dates, at, "boxcar", 10)) == [0, 1, 1, 1, 0, 0]  # [at - 10 d, at)
+    w = kernel_weights(dates, at, "exp", 2)
+    assert w[3] == pytest.approx(np.exp(-0.5 / 2)) and w[4] == 0 and w[5] == 0
+    assert w[0] == 0  # beyond 5 time constants
+    with pytest.raises(ValueError):
+        kernel_weights(dates, at, "gauss", 2)
+
+
+def test_rolling(data):
+    ss = data[0]
+    grid = [T0 - timedelta(days=5), T0 + timedelta(days=4), T0 + timedelta(days=8)]
+    fix = TRUE_SLOW
+    out = rolling(RUN, ss, grid, "boxcar", 4.0, fix=fix)
+    assert out[0] is None
+    assert out[1].session_ids == ["r0", "r1", "r2", "r3"] and out[2].session_ids == ["r4", "r5", "r6", "r7"]
+    assert out[1].ess == 4
+    direct = fit(RUN, ss, kernel_weights([s.start for s in ss], grid[1], "boxcar", 4.0), fix=fix)
+    assert out[1].cost <= direct.cost * (1 + 1e-6)
+    ex = rolling(RUN, ss, grid[1:], "exp", 3.0, fix=fix)
+    assert 1 < ex[1].ess < 8
+
+
+class StaticFD(HRModel):
+    """HR = h + k v + c g."""
+
+    name = "static"
+    version = 1
+    channels = ("v", "g")
+    params = (Param("k", 5.0, 0.0, 50.0), Param("c", 0.0, -5.0, 5.0))
+
+    def predict(self, theta, h, s):
+        return h + theta[0] * s.channels["v"] + theta[1] * s.channels["g"]
+
+
+class Static(StaticFD):
+    """The same, with exact derivatives."""
+
+    calls = 0
+
+    def jac(self, theta, h, s):
+        self.calls += 1
+        Jh = (s.seg[:, None] == np.arange(s.n_seg)).astype(float)
+        return np.column_stack([s.channels["v"], s.channels["g"]]), Jh
+
+
+def test_model_jacobian_is_used(data):
+    ss = [split_segments(data[0][0], 900.0), *data[0][1:3]]
+    m = Static()
+    a = fit(m, ss, [1.0, 2.0, 1.0])
+    b = fit(StaticFD(), ss, [1.0, 2.0, 1.0])
+    assert m.calls > 0
+    assert np.allclose(a.theta, b.theta, rtol=1e-6)
+    assert np.allclose(np.concatenate(a.h), np.concatenate(b.h), atol=1e-6)
+
+
+def test_ensemble_band_and_derived(base):
+    rng = np.random.default_rng(0)
+    draws = base.theta * (1 + 0.01 * rng.standard_normal((40, 8)))
+    ens = Ensemble(base.theta, draws, base.names, "bootstrap", 8, base.h_typ, base.h_typ + rng.normal(0, 1, 40))
+    lo, hi = ens.band(ens.map(lambda th: th[0]), 0.68)
+    assert lo < base.theta[0] < hi
+    with pytest.raises(ValueError, match="tail"):
+        ens.band(ens.map(lambda th: th[0]), 0.95)  # 40 draws leave 1 per tail
+    d = ens.derived(RUN)
+    assert d["HR_10"].shape == (40,)
+
+
+def test_jackknife_runs(base):
+    ens = jackknife(base, n_draws=300, seed=1)
+    assert ens.draws.shape == (300, 8) and ens.method == "jackknife" and ens.n_sessions == 8
+    sd = ens.draws.std(0)
+    assert np.all(sd > 0) and np.all(np.isfinite(ens.h_typ))
+    # white noise, correct model: spread comparable to the actual estimation error
+    assert np.all(np.abs(base.theta - TRUE) < 6 * sd)
+
+
+def test_bootstrap_workers_agree(data):
+    ss = data[0][:4]
+    f = fit(RUN, ss, fix=NO_SLOW)
+    a = bootstrap(RUN, ss, f, n=3, seed=2, workers=1)
+    b = bootstrap(RUN, ss, f, n=3, seed=2, workers=2)
+    assert np.array_equal(a.draws, b.draws) and np.array_equal(a.h_typ, b.h_typ)
+    assert a.method == "bootstrap" and a.n_sessions == 4
+
+
+def test_grade_curve_table(data, base):
+    ens = jackknife(base, n_draws=50)
+    tab = grade_curve_table(RUN, ens, data[0], min_minutes=20.0)
+    g = tab["grade_pct"]
+    assert np.all(np.diff(g) == 1) and g[0] < 0 < g[-1]
+    assert np.allclose(tab["f"], RUN.grade_factor(base.theta, g))
+    assert tab["draws"].shape == (50, len(g)) and np.allclose(tab["f_sd"], tab["draws"].std(0))
+    assert tab["minutes"].sum() > 0 and np.all(tab["minutes"] >= 0)
+    # hills reach about +-10 %: no support beyond
+    assert g[-1] <= 11 and g[0] >= -11
+    none = grade_curve_table(RUN, ens, data[0], min_minutes=1e6)
+    assert len(none["grade_pct"]) == 0
+
+
+def test_save_load_roundtrip(tmp_path, base):
+    base.ensemble = jackknife(base, n_draws=40)
+    try:
+        base.save(tmp_path / "fit")
+    finally:
+        ens, base.ensemble = base.ensemble, None
+    g = Fit.load(tmp_path / "fit")
+    assert g.model_name == "run_gap" and g.names == RUN.names and np.array_equal(g.theta, base.theta)
+    assert g.session_ids == base.session_ids and g.dates == base.dates
+    assert all(np.array_equal(a, b) for a, b in zip(g.h, base.h))
+    assert all(np.array_equal(a, b) for a, b in zip(g.pred, base.pred))
+    assert g.derived == pytest.approx(base.derived) and g.options == base.options
+    assert np.array_equal(g.ensemble.draws, ens.draws) and g.ensemble.method == "jackknife"
+    import json
+
+    res = json.loads((tmp_path / "fit" / "result.json").read_text())
+    assert res["model"] == {"name": "run_gap", "version": 1, "options": {}}
+    assert set(res["sessions"][0]) == {"id", "date", "weight", "baseline", "rms"}
+
+
+def test_ride_model_fits():
+    rng = np.random.default_rng(4)
+    m = RidePowerModel()
+    true = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.4, 0.0])
+    ss = []
+    for i in range(4):
+        t = np.arange(2400.0)
+        w = np.repeat(rng.uniform(120, 280, 12), 200)
+        cad = np.repeat(rng.uniform(70, 100, 12), 200)
+        hr = np.full(len(t), np.nan)
+        hr[0] = 110.0
+        s = make_session(t, hr, {"w": w, "cad": cad}, id=f"b{i}", start=T0 + timedelta(days=i))
+        s.hr = m.predict(true, np.full(len(t), 90.0 + i), s) + 0.5 * rng.standard_normal(len(t))
+        ss.append(s)
+    f = fit(m, ss)
+    assert f.free == ("k", "tau", "d", "tau_w", "c_cad")
+    assert np.allclose(f.theta[[0, 1, 5]], true[[0, 1, 5]], rtol=0.05)
+    assert set(f.derived) == {"HR_150", "HR_200", "HR_250", "rise", "fast"}
+
+
+@pytest.mark.slow
+def test_jackknife_and_bootstrap_spreads_agree():
+    ss, _ = synth_runs(30, 11, minutes=40, noise=1.5, phi=0.95, scatter_a=0.6, scatter_k=1.0)
+    f = fit(RUN, ss)
+    boot = bootstrap(RUN, ss, f, n=200, seed=0, workers=4)
+    jk = jackknife(f, n_draws=4000, seed=0)
+    db, dj = boot.derived(RUN), jk.derived(RUN)
+    ratios = {k: np.std(dj[k]) / np.std(db[k]) for k in ("f_up5", "f_dn5", "f_up10", "f_dn10", "HR_10", "HR_8")}
+    print("\njackknife sd / bootstrap sd:", {k: round(float(v), 3) for k, v in ratios.items()})
+    for k in ("f_up5", "f_dn5", "f_up10", "f_dn10"):
+        assert 0.7 <= ratios[k] <= 1.3, k
+
+
+# --- against the legacy scripts (private data) --------------------------------------------------------------
+
+
+def golden(sport):
+    p = LOCAL / f"model_goldens_{sport}.npz"
+    if not p.exists():
+        pytest.skip(f"{p.name} not present; see tests/tools/make_model_goldens.py")
+    z = np.load(p)
+    load = load_run if sport == "run" else load_ride
+    return z, [load(LOCAL / "model_fit" / str(n)) for n in z["files"]]
+
+
+@pytest.fixture(scope="module")
+def run_golden():
+    return golden("run")
+
+
+@pytest.fixture(scope="module")
+def ride_golden():
+    return golden("ride")
+
+
+@pytest.fixture(scope="module")
+def run_fit(run_golden):
+    return fit(RUN, run_golden[1])
+
+
+@pytest.fixture(scope="module")
+def ride_fit(ride_golden):
+    return fit(RidePowerModel(), ride_golden[1])
+
+
+@pytest.mark.local
+def test_run_fit_matches_legacy(run_golden, run_fit):
+    z, _ = run_golden
+    assert np.allclose(run_fit.theta, z["theta"], rtol=1e-6, atol=0)
+    assert np.allclose(np.concatenate(run_fit.h), z["h"], rtol=1e-6, atol=0)
+    assert run_fit.cost == pytest.approx(float(z["cost"]), rel=1e-6)
+
+
+@pytest.mark.local
+def test_run_robust_fit_matches_legacy(run_golden):
+    z, ss = run_golden
+    f = fit(RUN, ss, robust=True)
+    assert np.allclose(f.theta, z["theta_robust"], rtol=1e-3, atol=0)
+
+
+@pytest.mark.local
+def test_ride_fit_matches_legacy(ride_golden, ride_fit):
+    z, _ = ride_golden
+    assert np.allclose(ride_fit.theta, z["theta"], rtol=1e-6, atol=0)
+    assert np.allclose(np.concatenate(ride_fit.h), z["h"], rtol=1e-6, atol=0)
+    assert ride_fit.cost == pytest.approx(float(z["cost"]), rel=1e-6)
+
+
+@pytest.mark.local
+def test_bootstrap_matches_legacy(run_golden, run_fit, ride_golden, ride_fit):
+    for (z, ss), f, model in ((run_golden, run_fit, RUN), (ride_golden, ride_fit, RidePowerModel())):
+        ens = bootstrap(model, ss, f, n=len(z["boot"]), seed=0)
+        rows = np.column_stack([ens.draws, ens.h_typ])
+        assert np.allclose(rows, z["boot"], rtol=1e-3, atol=0), model.name
+
+
+@pytest.mark.local
+def test_cross_validation_matches_legacy(run_golden, ride_golden):
+    z, ss = run_golden
+    err, _ = cross_validate(RUN, ss)
+    assert np.allclose(err, z["cv_err"], rtol=1e-6, atol=0)
+    err, _ = cross_validate(RunGapModel(curve=lambda g: np.ones_like(g)), ss)
+    assert np.allclose(err, z["cv_err_flat"], rtol=1e-6, atol=0)
+    z, ss = ride_golden
+    err, _ = cross_validate(RidePowerModel(), ss)
+    assert np.allclose(err, z["cv_err"], rtol=1e-6, atol=0)
+
+
+@pytest.mark.local
+def test_grade_table_matches_legacy(run_golden):
+    z, ss = run_golden
+    if "table_full" not in z:
+        pytest.skip("goldens predate table_full; rerun make_model_goldens.py")
+    ens = Ensemble(
+        z["theta"], z["boot"][:, :8], RUN.names, "bootstrap", len(ss), float(np.median(z["h"])), z["boot"][:, 8]
+    )
+    tab = grade_curve_table(RUN, ens, ss, grades=np.arange(-12, 17), min_minutes=0.0)
+    mine = np.column_stack([tab["grade_pct"], tab["f"], tab["f_sd"]])
+    assert np.allclose(mine, z["table_full"], rtol=1e-6, atol=0)
+    # the file write_table produced, at its printed precision
+    assert np.all(np.abs(mine - z["table"][:, :3]) <= 0.5e-4 + 1e-12)

@@ -1,0 +1,337 @@
+"""Heart-rate models: the contract the fit engine relies on, and the two built-in models.
+
+Both built-ins share one dynamics:
+
+    dHR/dt = (HR_eq - HR) / tau,   HR_eq = h + k * P + d * W,   dW/dt = max(0, P - p_d) - W / tau_w
+
+with h a per-session (or per-segment) baseline and P the effort: grade-adjusted speed for runs, power plus a
+cadence term for rides. W is a slow stage that makes HR creep up through a sustained effort and linger after it.
+"""
+
+import importlib.util
+import itertools
+import pickle
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from numba import njit
+
+
+@dataclass(frozen=True)
+class Param:
+    name: str
+    x0: float
+    lo: float
+    hi: float
+    starts: tuple[float, ...] = ()  # multistart values; the engine takes the product over parameters
+    free: bool = True  # False: held at x0
+
+
+class HRModel:
+    """A model maps shared parameters theta and a session's channels to HR. The engine never looks inside.
+
+    Required:
+        name, version        stored with every result; prediction refuses on a version mismatch
+        channels             Session.channels keys that predict reads
+        params               tuple of Param, the order of theta
+        predict(theta, h, s) modeled HR per sample; h is a per-sample baseline array. The state starts at
+                             the first measured HR and resets to the measured HR after a pause.
+    Optional (define the method to opt in):
+        grade_factor(theta, grade_pct)  the fit then yields a grade-adjustment curve
+        derived(theta, h_typ) -> dict   reported quantities that are less correlated than theta
+        jac(theta, h, s) -> (J_theta, J_h)  exact derivatives of predict: (n, len(params)) and
+                             (n, s.n_seg), the latter with respect to each segment's baseline
+    """
+
+    name = ""
+    version = 0
+    channels: tuple[str, ...] = ()
+    params: tuple[Param, ...] = ()
+    baseline = Param("h", 100.0, 40.0, 220.0)
+    options: dict = {}  # constructor arguments, stored with results
+
+    @property
+    def names(self):
+        return tuple(p.name for p in self.params)
+
+    def x0(self):
+        return np.array([p.x0 for p in self.params], float)
+
+    def predict(self, theta, h, s):
+        raise NotImplementedError("a model must define predict(theta, h, s)")
+
+
+@njit(cache=True)
+def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w):
+    """HR and slow-stage state W, stepped exactly for piecewise-constant P. h is per sample."""
+    n = len(dt)
+    hr = np.empty(n)
+    W = np.empty(n)
+    x, w = np.nan, 0.0
+    for i in range(n):  # start from the first valid HR
+        if not np.isnan(hr_obs[i]):
+            x = hr_obs[i]
+            break
+    for i in range(n):
+        if reset[i]:
+            w *= np.exp(-gap[i] / tau_w)
+            if not np.isnan(hr_obs[i]):
+                x = hr_obs[i]
+        else:
+            e = np.exp(-dt[i] / tau_w)
+            w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
+            eq = h[i] + k * P[i] + d * w
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / tau))
+        hr[i] = x
+        W[i] = w
+    return hr, W
+
+
+def quad_f(a, b, c, grade_pct):
+    """1 + a x + (b uphill, c downhill) x^2 with x = grade / 100, floored at 0.1."""
+    g = np.asarray(grade_pct, float)
+    return np.maximum(1 + a * (g / 100) + np.where(g < 0, c, b) * (g / 100) ** 2, 0.1)
+
+
+PACE_10, PACE_8 = 1609.344 / 600, 1609.344 / 480  # 10:00 and 8:00 per mile, m/s
+
+
+class RunGapModel(HRModel):
+    """Runs: P = v * f(g) with f the quadratic grade factor (a, b, c), or a fixed curve f(grade_pct) when given
+    (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d and
+    tau_w, which are then unidentified."""
+
+    version = 1
+    channels = ("v", "g")
+
+    def __init__(self, curve=None):
+        self.curve = curve
+        self.name = "run_gap" if curve is None else "run_gap_fixed_curve"
+        self.options = {} if curve is None else {"curve": getattr(curve, "__name__", repr(curve))}
+        p = [
+            Param("k", 12.0, 0.0, 100.0),
+            Param("tau", 45.0, 5.0, 300.0),
+            Param("d", 0.02, 0.0, 0.5),
+            Param("p_d", 2.5, 1.0, 6.0, starts=(2.0, 2.6, 3.3)),
+            Param("tau_w", 600.0, 60.0, 14400.0, starts=(300.0, 1800.0, 5400.0)),
+        ]
+        if curve is None:
+            p += [Param("a", 3.0, -50.0, 50.0), Param("b", 12.0, -200.0, 200.0), Param("c", 12.0, -200.0, 200.0)]
+        self.params = tuple(p)
+
+    def grade_factor(self, theta, grade_pct):
+        if self.curve is not None:
+            return np.asarray(self.curve(np.asarray(grade_pct, float)), float)
+        return quad_f(theta[5], theta[6], theta[7], grade_pct)
+
+    def predict(self, theta, h, s):
+        k, tau, d, p_d, tau_w = theta[:5]
+        P = s.channels["v"] * self.grade_factor(theta, s.channels["g"])
+        return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w)[0]
+
+    def derived(self, theta, h_typ):
+        """Steady-state HR at 10:00 and 8:00/mi GAP, their difference, the fraction of it on the fast timescale,
+        and f at +-5 and +-10 %."""
+        k, tau, d, p_d, tau_w = theta[:5]
+
+        def ss(P):
+            return h_typ + k * P + d * tau_w * max(0.0, P - p_d)
+
+        rise = ss(PACE_8) - ss(PACE_10)
+        f = {
+            f"f_{'up' if g > 0 else 'dn'}{abs(g)}": float(self.grade_factor(theta, float(g))) for g in (5, -5, 10, -10)
+        }
+        return dict(HR_10=ss(PACE_10), HR_8=ss(PACE_8), rise=rise, fast=k * (PACE_8 - PACE_10) / rise, **f)
+
+
+CAD_REF = 80.0  # rpm, about the median pedaling cadence
+CAD_FORMS = ("linear", "quad", "cubic")
+
+
+def cadence_watts(c_cad, c_cad2, cad, form):
+    """Watts-equivalent of pedaling at cad rather than CAD_REF; c_cad is the slope at CAD_REF (W per rpm).
+    quad adds c_cad2 (W per rpm^2); cubic is internal work growing as cadence^3. Coasting adds nothing."""
+    x = np.asarray(cad, float) - CAD_REF
+    if form == "cubic":
+        out = c_cad * CAD_REF / 3 * ((x / CAD_REF + 1) ** 3 - 1)
+    else:
+        out = c_cad * x + (c_cad2 * x**2 if form == "quad" else 0.0)
+    return np.where(np.asarray(cad) > 0, out, 0.0)
+
+
+class RidePowerModel(HRModel):
+    """Rides: P = (power + cadence term) / 100 W. cad_form None drops the cadence term. Without threshold the
+    slow stage builds from zero power (p_d = 0); held-out error has not supported freeing it."""
+
+    name = "ride_power"
+    version = 1
+    channels = ("w", "cad")
+
+    def __init__(self, cad_form="linear", threshold=False):
+        if cad_form is not None and cad_form not in CAD_FORMS:
+            raise ValueError(f"cad_form must be one of {CAD_FORMS} or None")
+        self.options = dict(cad_form=cad_form, threshold=threshold)
+        self.cad_form = cad_form or "linear"  # with c_cad held at 0 the linear term is exactly zero
+        self.params = (
+            Param("k", 15.0, 0.0, 100.0),
+            Param("tau", 40.0, 5.0, 300.0),
+            Param("d", 0.02, 0.0, 0.5),
+            Param("p_d", 1.5 if threshold else 0.0, 0.5, 5.0, starts=(1.5, 2.0, 2.5), free=threshold),
+            Param("tau_w", 600.0, 60.0, 14400.0, starts=(300.0, 1800.0, 5400.0)),
+            Param("c_cad", 0.0, -10.0, 10.0, free=cad_form is not None),
+            Param("c_cad2", 0.0, -1.0, 1.0, free=cad_form == "quad"),
+        )
+
+    def power(self, theta, s):
+        return (s.channels["w"] + cadence_watts(theta[5], theta[6], s.channels["cad"], self.cad_form)) / 100.0
+
+    def predict(self, theta, h, s):
+        k, tau, d, p_d, tau_w = theta[:5]
+        return simulate(s.dt, s.gap, s.reset, s.hr, self.power(theta, s), h, k, tau, d, p_d, tau_w)[0]
+
+    def derived(self, theta, h_typ):
+        """Steady-state HR at 150, 200 and 250 W (cadence at CAD_REF), the 200-250 W rise, and the fraction of
+        it on the fast timescale."""
+        k, tau, d, p_d, tau_w = theta[:5]
+        hr = {w: h_typ + k * w / 100 + d * tau_w * max(0.0, w / 100 - p_d) for w in (150, 200, 250)}
+        rise = hr[250] - hr[200]
+        return {**{f"HR_{w}": v for w, v in hr.items()}, "rise": rise, "fast": k * 0.5 / rise if rise else np.nan}
+
+
+def load_model(path):
+    """The MODEL object defined by a .py file."""
+    path = Path(path)
+    spec = importlib.util.spec_from_file_location(f"hrmodel_user_model_{path.stem}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if not hasattr(mod, "MODEL"):
+        raise AttributeError(f"{path} defines no MODEL")
+    model = mod.MODEL
+    model.source_path = str(path)  # lets worker processes reload it
+    return model
+
+
+# --- checking a model ---------------------------------------------------------------------------------------
+
+_TEST_CHANNELS = {"v": (3.0, 0.6), "g": (0.0, 8.0), "w": (200.0, 60.0), "cad": (85.0, 10.0)}
+
+
+def _test_session(channels, planned=False):
+    from .sessions import make_session
+
+    n = 1800
+    t = np.arange(n, dtype=float)
+    t[900:] += 120  # one pause, so the reset path runs
+    ch = {}
+    for j, c in enumerate(channels):
+        mid, amp = _TEST_CHANNELS.get(c, (1.0, 0.5))
+        ch[c] = mid + amp * np.sin(2 * np.pi * t / (300 + 70 * j))
+    hr = np.full(n, np.nan)
+    hr[0] = 110.0
+    if not planned:
+        hr = 110 + 30 * (1 - np.exp(-t / 120)) + 3 * np.sin(t / 37)
+    return make_session(t, hr, ch, id="check")
+
+
+def check_model(model):
+    """Problems a plug-in author has to fix, as messages; an empty list means the model satisfies the
+    contract."""
+    if not isinstance(model, HRModel):
+        return ["MODEL must be an instance of a subclass of hrmodel.models.HRModel"]
+    out = []
+    for attr, typ in (("name", str), ("version", int), ("channels", tuple), ("params", tuple)):
+        if not isinstance(getattr(model, attr, None), typ):
+            out.append(f"{attr} must be a {typ.__name__}")
+    if out:
+        return out
+    if not all(isinstance(c, str) for c in model.channels):
+        out.append("channels must be strings (Session.channels keys)")
+    if not all(isinstance(p, Param) for p in (*model.params, model.baseline)):
+        return out + ["params and baseline must be Param instances"]
+    names = [p.name for p in model.params]
+    if len(set(names)) != len(names):
+        out.append(f"parameter names repeat: {names}")
+    if model.baseline.name in names:
+        out.append(f"a parameter may not be named {model.baseline.name!r} (the baseline)")
+    for p in model.params:
+        if not p.lo < p.hi:
+            out.append(f"{p.name}: lo {p.lo} must be below hi {p.hi}")
+        if p.free and not p.lo <= p.x0 <= p.hi:
+            out.append(f"{p.name}: x0 {p.x0} is outside [{p.lo}, {p.hi}]")
+        bad = [v for v in p.starts if not p.lo <= v <= p.hi]
+        if p.free and bad:
+            out.append(f"{p.name}: starts {bad} are outside [{p.lo}, {p.hi}]")
+    theta = np.array([p.x0 for p in model.params], float)
+    for planned in (False, True):
+        s = _test_session(model.channels, planned)
+        what = "a planned session (hr = [hr0, nan, ...])" if planned else "a test session"
+        h = np.full(len(s.t), model.baseline.x0)
+        before = [a.copy() for a in (s.hr, *s.channels.values())]
+        try:
+            y = np.asarray(model.predict(theta, h, s))
+        except Exception as e:  # report any failure to the author
+            out.append(f"predict raised {type(e).__name__}: {e} on {what}")
+            continue
+        if y.shape != s.t.shape:
+            out.append(f"predict returned shape {y.shape} on {what}; expected one value per sample {s.t.shape}")
+            continue
+        if not np.all(np.isfinite(y)):
+            out.append(f"predict returned {np.sum(~np.isfinite(y))} non-finite values on {what}")
+        if not all(np.array_equal(a, b, equal_nan=True) for a, b in zip(before, (s.hr, *s.channels.values()))):
+            out.append(f"predict modified its input session on {what}")
+        if not planned:
+            y2 = np.asarray(model.predict(theta, h + 5.0, s))
+            if np.allclose(y2, y):
+                out.append("predict does not depend on the baseline h")
+            if not np.array_equal(y, np.asarray(model.predict(theta, h, s))):
+                out.append("predict is not deterministic")
+    if hasattr(model, "grade_factor"):
+        g = np.linspace(-20, 20, 41)
+        try:
+            f = np.asarray(model.grade_factor(theta, g))
+            if f.shape != g.shape or not np.all(np.isfinite(f)):
+                out.append("grade_factor must return a finite value per grade")
+        except Exception as e:
+            out.append(f"grade_factor raised {type(e).__name__}: {e}")
+    if hasattr(model, "derived"):
+        try:
+            d = model.derived(theta, model.baseline.x0)
+            if not isinstance(d, dict) or not all(isinstance(k, str) and np.isscalar(v) for k, v in d.items()):
+                out.append("derived must return a dict of str -> number")
+        except Exception as e:
+            out.append(f"derived raised {type(e).__name__}: {e}")
+    if hasattr(model, "jac"):
+        out += _check_jac(model, theta)
+    try:
+        pickle.dumps(model)
+    except Exception as e:
+        if not hasattr(model, "source_path"):
+            out.append(f"model cannot be pickled ({e}), so it cannot run in worker processes")
+    return out
+
+
+def _check_jac(model, theta):
+    s = _test_session(model.channels)
+    h = np.full(len(s.t), model.baseline.x0)
+    try:
+        Jt, Jh = (np.asarray(a) for a in model.jac(theta, h, s))
+    except Exception as e:
+        return [f"jac raised {type(e).__name__}: {e}"]
+    if Jt.shape != (len(s.t), len(model.params)) or Jh.shape != (len(s.t), s.n_seg):
+        return [f"jac must return arrays of shape {(len(s.t), len(model.params))} and {(len(s.t), s.n_seg)}"]
+    out = []
+    for j, p in itertools.chain(enumerate(model.params), [(None, model.baseline)]):
+        step = 1e-6 * max(1.0, abs(p.x0))
+        if j is None:
+            num = (model.predict(theta, h + step, s) - model.predict(theta, h - step, s)) / (2 * step)
+            ana = Jh[:, 0]
+        else:
+            tp, tm = theta.copy(), theta.copy()
+            tp[j] += step
+            tm[j] -= step
+            num = (model.predict(tp, h, s) - model.predict(tm, h, s)) / (2 * step)
+            ana = Jt[:, j]
+        if not np.allclose(ana, num, rtol=1e-4, atol=1e-6 * max(1.0, np.abs(num).max())):
+            out.append(f"jac column for {p.name} disagrees with finite differences")
+    return out

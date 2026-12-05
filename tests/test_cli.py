@@ -1,0 +1,80 @@
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from test_fit import RUN, TRUE_SLOW, synth_runs
+
+from hrmodel import report
+from hrmodel.cli import main, parse
+from hrmodel.fit import bootstrap, fit, grade_curve_table
+
+LOCAL = Path(__file__).resolve().parent / "local"
+
+
+@pytest.fixture(scope="module")
+def fitted():
+    sessions, _ = synth_runs(8, seed=3)
+    f = fit(RUN, sessions, fix=TRUE_SLOW)
+    f.ensemble = bootstrap(RUN, sessions, f, n=10, seed=0)
+    return sessions, f
+
+
+def test_report_files(fitted, tmp_path):
+    sessions, f = fitted
+    q = report.quantities(RUN, f)
+    header = dict(title="t", facts={"Sessions": "8"})
+    report.write_markdown(tmp_path / "x.md", RUN, f, q, header, cv_rmse=1.23)
+    report.write_draws(tmp_path / "x_draws.csv", q)
+    report.write_sessions(tmp_path / "x_sessions.csv", f)
+    table = grade_curve_table(RUN, f.ensemble, sessions, min_minutes=1.0)
+    report.write_gapcurve(tmp_path / "x_gapcurve.dat", table, {"surface": "road"})
+
+    md = (tmp_path / "x.md").read_text()
+    for name in [*RUN.names, "slow_gain", "h_typ", "HR_10", "f_dn10"]:
+        assert f"| {name} |" in md
+    assert "| d | 0.02 | held |" in md  # fixed parameters are marked, not given a spread
+    assert "1.23 bpm" in md
+
+    with open(tmp_path / "x_draws.csv") as fh:
+        rows = list(csv.reader(fh))
+    free = [n for n in RUN.names if n in f.free]
+    assert rows[0][: len(free)] == free and "d" not in rows[0]
+    assert len(rows) == 1 + 10
+
+    with open(tmp_path / "x_sessions.csv") as fh:
+        assert len(list(csv.reader(fh))) == 1 + len(sessions)
+
+    lines = (tmp_path / "x_gapcurve.dat").read_text().splitlines()
+    assert lines[0] == "# gapcurve 1"
+    assert json.loads(lines[1][len("# meta: ") :]) == {"surface": "road"}
+    data = np.loadtxt(tmp_path / "x_gapcurve.dat", ndmin=2)
+    assert np.all(np.diff(data[:, 0]) > 0)
+    assert np.allclose(data[:, 1], RUN.grade_factor(f.theta, data[:, 0]))
+    assert data.shape[1] == 4 + 10  # grade, f, f_sd, minutes, then one column per draw
+
+
+def test_window_options_are_exclusive():
+    with pytest.raises(SystemExit):
+        parse(["run", "--data", "x", "--window", "30", "--exp", "10"])
+
+
+def test_too_few_sessions_exits(tmp_path):
+    with pytest.raises(SystemExit, match="usable run"):
+        main(["run", "--data", str(tmp_path), "--cache", str(tmp_path / "cache"), "--out", str(tmp_path / "x")])
+
+
+@pytest.mark.local
+@pytest.mark.parametrize("kind", ["run", "ride"])
+def test_cli_end_to_end(kind, tmp_path):
+    data = LOCAL / "model_fit"
+    if not data.exists():
+        pytest.skip("model_fit/ not present; see tests/tools/make_model_goldens.py")
+    out = tmp_path / "out" / kind
+    main([kind, "--data", str(data), "--until", "2026-12-01", "--boot", "5", "--workers", "1", "--no-cv",
+          "--cache", str(tmp_path / "cache"), "--out", str(out)])
+    md = Path(f"{out}.md").read_text()
+    assert "| k |" in md and "| h_typ |" in md
+    assert Path(f"{out}_draws.csv").exists() and Path(f"{out}_sessions.csv").exists()
+    assert Path(f"{out}_gapcurve.dat").exists() == (kind == "run")

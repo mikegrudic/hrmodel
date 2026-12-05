@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools >= 77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hrmodel"
+version = "0.1.0"
+description = "Personal heart-rate models for running (grade-adjusted pace) and cycling (power), fit to your own activities"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "scipy",
+    "numba",
+    "fitparse",
+]
+
+[project.optional-dependencies]
+garmin = ["garmin-connect-personal-api-python"]
+test = ["pytest"]
+
+[project.scripts]
+hrmodel = "hrmodel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: long-running",
+    "local: needs private data under tests/local",
+]
+addopts = "-m 'not slow'"
