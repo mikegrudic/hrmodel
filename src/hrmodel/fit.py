@@ -453,7 +453,7 @@ def _pool_replicate(idx):
     return _replicate(_POOL["model"], _POOL["sessions"], _POOL["w"], idx, _POOL["kw"])
 
 
-def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1):
+def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
     """Refits to the fit's sessions resampled with replacement, each keeping its weight. Each replicate starts
     from the fit's values of the parameters that have multistart values, the rest at x0. Seconds within a
     session are strongly correlated, so sessions are the independent unit.
@@ -462,7 +462,8 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1):
     same objective, but the optimizer stops at measurably different points along poorly determined directions
     (p_d, tau_w), so duplicating keeps replicates identical to refitting the resampled list itself.
 
-    sessions: the list that was passed to fit()."""
+    sessions: the list that was passed to fit(). progress(k) is called after each replicate with the number
+    done; if it returns True the remaining replicates are skipped and the ensemble holds those done so far."""
     act = [sessions[i] for i in fitted.index] if fitted.index is not None else list(sessions)
     rng = np.random.default_rng(seed)
     N = len(act)
@@ -470,12 +471,20 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1):
     o = fitted.options
     start = {p.name: t for p, t in zip(model.params, fitted.theta) if p.starts and p.name in fitted.free}
     kw = dict(robust=o["robust"], f_scale=o["f_scale"], stride=o["stride"], fix=o["fix"], start=start, multistart=False)
+    rows = []
     if workers > 1:
         ref = getattr(model, "source_path", model)
         with ProcessPoolExecutor(workers, initializer=_pool_init, initargs=(ref, act, fitted.w, kw)) as ex:
-            rows = list(ex.map(_pool_replicate, draws))
+            for row in ex.map(_pool_replicate, draws):
+                rows.append(row)
+                if progress is not None and progress(len(rows)):
+                    ex.shutdown(cancel_futures=True)
+                    break
     else:
-        rows = [_replicate(model, act, fitted.w, idx, kw) for idx in draws]
+        for idx in draws:
+            rows.append(_replicate(model, act, fitted.w, idx, kw))
+            if progress is not None and progress(len(rows)):
+                break
     return Ensemble(
         theta_hat=fitted.theta.copy(),
         draws=np.array([r[0] for r in rows]),

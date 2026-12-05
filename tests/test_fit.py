@@ -237,6 +237,19 @@ def test_bootstrap_workers_agree(data):
     assert a.method == "bootstrap" and a.n_sessions == 4
 
 
+def test_bootstrap_progress_hook_and_early_stop(data):
+    ss = data[0][:4]
+    f = fit(RUN, ss, fix=NO_SLOW)
+    seen = []
+    full = bootstrap(RUN, ss, f, n=5, seed=1, progress=lambda k: seen.append(k))
+    assert seen == [1, 2, 3, 4, 5] and len(full.draws) == 5
+    stop = lambda k: k >= 2  # noqa: E731
+    serial = bootstrap(RUN, ss, f, n=5, seed=1, progress=stop)
+    assert np.array_equal(serial.draws, full.draws[:2]) and np.array_equal(serial.h_typ, full.h_typ[:2])
+    pooled = bootstrap(RUN, ss, f, n=5, seed=1, workers=2, progress=stop)
+    assert len(pooled.draws) == 2 and np.allclose(pooled.draws, full.draws[:2])
+
+
 def test_grade_curve_table(data, base):
     ens = jackknife(base, n_draws=50)
     tab = grade_curve_table(RUN, ens, data[0], min_minutes=20.0)
