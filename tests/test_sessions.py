@@ -1,5 +1,4 @@
 import os
-from functools import partial
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -222,7 +221,7 @@ def golden(sport):
 @pytest.mark.parametrize("sport", ["run", "ride"])
 def test_loader_matches_legacy(sport):
     z = golden(sport)
-    load = partial(S.load_run, speed="watch") if sport == "run" else S.load_ride  # the legacy script's speed
+    load = S.load_run if sport == "run" else S.load_ride
     chans = ("v", "g") if sport == "run" else ("w", "cad")
     for i, name in enumerate(z["files"]):
         s = load(LOCAL / "model_fit" / str(name))

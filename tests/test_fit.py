@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -326,7 +325,7 @@ def golden(sport):
     if not p.exists():
         pytest.skip(f"{p.name} not present; see tests/tools/make_model_goldens.py")
     z = np.load(p)
-    load = partial(load_run, speed="watch") if sport == "run" else load_ride  # the legacy script's speed
+    load = load_run if sport == "run" else load_ride
     return z, [load(LOCAL / "model_fit" / str(n)) for n in z["files"]]
 
 
