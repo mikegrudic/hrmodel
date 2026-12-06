@@ -243,6 +243,18 @@ def test_bootstrap_workers_agree(data):
     assert a.method == "bootstrap" and a.n_sessions == 4
 
 
+def test_fit_and_cross_validate_workers_agree(data):
+    """Starts and folds solved in worker processes give the serial results bit for bit, Jacobian included."""
+    ss = data[0][:4]
+    a, b = fit(RUN, ss), fit(RUN, ss, workers=2)
+    assert np.array_equal(a.theta, b.theta) and a.cost == b.cost
+    assert all(np.array_equal(x, y) for x, y in zip(a.h, b.h))
+    assert np.array_equal(jackknife(a).draws, jackknife(b).draws)
+    m = RunGapModel(tau_hr=True, grade_form="quad_linear")
+    (e1, p1), (e2, p2) = cross_validate(m, ss), cross_validate(m, ss, workers=2)
+    assert np.array_equal(e1, e2) and all(np.array_equal(x, y) for x, y in zip(p1, p2))
+
+
 def test_bootstrap_progress_hook_and_early_stop(data):
     ss = data[0][:4]
     f = fit(RUN, ss, fix=NO_SLOW)

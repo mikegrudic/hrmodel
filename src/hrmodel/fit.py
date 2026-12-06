@@ -75,7 +75,7 @@ class _Problem:
         unknown = set(fix) - set(model.names)
         if unknown:
             raise ValueError(f"fix names unknown parameters {sorted(unknown)}; the model has {model.names}")
-        self.model, self.sessions, self.w = model, sessions, np.asarray(w, float)
+        self.model, self.sessions, self.w, self.fix = model, sessions, np.asarray(w, float), dict(fix)
         self.stride, self.robust, self.f_scale = stride, robust, f_scale
         self.theta0 = np.array([fix.get(p.name, p.x0) for p in model.params], float)
         self.free = [j for j, p in enumerate(model.params) if p.free and p.name not in fix]
@@ -328,14 +328,26 @@ def _jsonable(o):
 # --- fitting ------------------------------------------------------------------------------------------------
 
 
-def fit(model, sessions, w=None, *, robust=False, f_scale=4.0, stride=5, fix=None, start=None, multistart=True):
-    """Least squares (TRF, bounds, x_scale="jac", block-sparse finite differences) over the sessions with
-    positive weight.
+def fit(
+    model, sessions, w=None, *, robust=False, f_scale=4.0, stride=5, fix=None, start=None, multistart=True, workers=1
+):
+    """Least squares (TRF, bounds, x_scale="jac", block-sparse finite differences or the model's jac) over the
+    sessions with positive weight.
 
     robust: soft-L1 loss with scale f_scale (bpm). fix: {name: value} held fixed. start: {name: value}
     initial values. multistart: also start from every combination of the Param.starts of free parameters
-    not named in start, keeping the lowest cost. Baselines start at model.baseline.x0.
+    not named in start, keeping the lowest cost. Baselines start at model.baseline.x0. workers: processes
+    for the starts; the fit is the same with any number.
     """
+    index, prob, x0s = _prepare(model, sessions, w, robust, f_scale, stride, fix, start, multistart)
+    act = [sessions[i] for i in index]
+    (sols,) = _solve_starts(model, act, [(np.arange(len(act)), prob, x0s)], workers)
+    options = dict(robust=robust, f_scale=f_scale, stride=stride, fix=prob.fix, multistart=multistart)
+    return _result(prob, _lowest(sols), index, options)
+
+
+def _prepare(model, sessions, w, robust, f_scale, stride, fix, start, multistart):
+    """(positions of the sessions with weight, the problem over them, its start vectors in multistart order)."""
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     if w.shape != (len(sessions),) or np.any(w < 0) or not np.all(np.isfinite(w)):
         raise ValueError("w must hold one finite, non-negative weight per session")
@@ -343,8 +355,7 @@ def fit(model, sessions, w=None, *, robust=False, f_scale=4.0, stride=5, fix=Non
     if not len(index):
         raise ValueError("no session has positive weight")
     fix, start = dict(fix or {}), dict(start or {})
-    act = [sessions[i] for i in index]
-    prob = _Problem(model, act, w[index], stride, robust, f_scale, fix)
+    prob = _Problem(model, [sessions[i] for i in index], w[index], stride, robust, f_scale, fix)
     base = prob.theta0.copy()
     for j in prob.free:
         base[j] = start.get(model.params[j].name, base[j])
@@ -354,16 +365,41 @@ def fit(model, sessions, w=None, *, robust=False, f_scale=4.0, stride=5, fix=Non
     if not multistart:
         grid = []
     nh = int(prob.nseg.sum())
-    best = None
+    x0s = []
     for combo in itertools.product(*[s for _, s in grid]):
         th = base.copy()
         for (j, _), v in zip(grid, combo):
             th[j] = v
-        sol = prob.solve(np.r_[th[prob.free], np.full(nh, model.baseline.x0)])
+        x0s.append(np.r_[th[prob.free], np.full(nh, model.baseline.x0)])
+    return index, prob, x0s
+
+
+def _lowest(sols):
+    """The first solution of lowest cost."""
+    best = None
+    for sol in sols:
         if best is None or sol.cost < best.cost:
             best = sol
-    options = dict(robust=robust, f_scale=f_scale, stride=stride, fix=fix, multistart=multistart)
-    return _result(prob, best, index, options)
+    return best
+
+
+def _solve_starts(model, sessions, problems, workers):
+    """Solutions of [(positions in sessions, problem, start vectors)], as lists in the same order. With workers > 1
+    every start of every problem is a task for a process pool."""
+    tasks = [(idx, prob, x0) for idx, prob, x0s in problems for x0 in x0s]
+    if workers <= 1 or len(tasks) <= 1:
+        flat = [prob.solve(x0) for _, prob, x0 in tasks]
+    else:
+        ref = getattr(model, "source_path", model)
+        args = [(idx, p.w, p.stride, p.robust, p.f_scale, p.fix, x0) for idx, p, x0 in tasks]
+        n = min(workers, len(tasks))
+        with ProcessPoolExecutor(n, initializer=_pool_init, initargs=(ref, sessions, None, None)) as ex:
+            flat = list(ex.map(_pool_solve, args))
+    out, k = [], 0
+    for _, _, x0s in problems:
+        out.append(flat[k : k + len(x0s)])
+        k += len(x0s)
+    return out
 
 
 def _result(prob, sol, index, options):
@@ -409,20 +445,25 @@ def baselines(model, theta, sessions, *, robust=False, f_scale=4.0, stride=5):
     return f.h
 
 
-def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=4.0, stride=5, fix=None):
+def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=4.0, stride=5, fix=None, workers=1):
     """Held-out errors and predictions. Fold k holds out sessions i with i % n_folds == k: everything is refit
     on the others, then only the held-out sessions' baselines. Returns (errors scored as in scored(),
-    concatenated in session order; modeled HR per session)."""
+    concatenated in session order; modeled HR per session). workers: processes for the folds' starts, all at
+    once; the result is the same with any number."""
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     loss = dict(robust=robust, f_scale=f_scale, stride=stride)
-    preds = [None] * len(sessions)
+    folds = []
     for k in range(n_folds):
         test = [i for i in range(len(sessions)) if i % n_folds == k]
         wk = w.copy()
         wk[test] = 0.0
-        f = fit(model, sessions, wk, fix=fix, **loss)
-        for i, h in zip(test, baselines(model, f.theta, [sessions[i] for i in test], **loss)):
-            preds[i] = model.predict(f.theta, h[sessions[i].seg], sessions[i])
+        folds.append((test, *_prepare(model, sessions, wk, robust, f_scale, stride, fix, None, True)))
+    sols = _solve_starts(model, sessions, [(index, prob, x0s) for _, index, prob, x0s in folds], workers)
+    preds = [None] * len(sessions)
+    for (test, index, prob, _), fold_sols in zip(folds, sols):
+        theta = prob.theta(_lowest(fold_sols).x)
+        for i, h in zip(test, baselines(model, theta, [sessions[i] for i in test], **loss)):
+            preds[i] = model.predict(theta, h[sessions[i].seg], sessions[i])
     err = np.concatenate([scored(s, p) for s, p in zip(sessions, preds)])
     return err, preds
 
@@ -471,6 +512,11 @@ def _replicate(model, sessions, w, idx, kw, groups=None):
 
 def _pool_replicate(idx):
     return _replicate(_POOL["model"], _POOL["sessions"], _POOL["w"], idx, _POOL["kw"], _POOL["groups"])
+
+
+def _pool_solve(args):
+    idx, w, stride, robust, f_scale, fix, x0 = args
+    return _Problem(_POOL["model"], [_POOL["sessions"][i] for i in idx], w, stride, robust, f_scale, fix).solve(x0)
 
 
 def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, groups=None):

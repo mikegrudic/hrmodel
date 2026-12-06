@@ -133,7 +133,7 @@ Runs without altitude are skipped.
 | `--tau-hr` | The fast time constant depends on HR, tau(HR) = tau exp(beta_tau (HR - 145) / 10); on rides in place of tau_dn |
 | `--grade-form quad_linear` | The grade factor is the quadratic inside ±25 % and its tangent line beyond (runs) |
 | `--boot N` | Number of bootstrap resamples (default 200) |
-| `--workers N` | Processes for the bootstrap |
+| `--workers N` | Processes for the multistart, cross-validation and bootstrap |
 | `--no-cv` | Skips held-out error |
 
 ## Output
@@ -174,7 +174,8 @@ The engine is importable on its own:
   takes `tau_hr=True` for tau(HR), which appends beta_tau (and, on rides, drops tau_dn). The run models take
   `grade_form="quad_linear"`, stored in the fit's model options; `grade_f` evaluates either form.
 - `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
-  baseline too), cross-validation, rolling fits and grade-curve tables.
+  baseline too), cross-validation, rolling fits and grade-curve tables. `fit`, `cross_validate` and `bootstrap`
+  take `workers`, processes that give the same result as one.
 
 ## Tests
 

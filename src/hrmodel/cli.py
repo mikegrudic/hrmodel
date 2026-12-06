@@ -51,7 +51,7 @@ def parse(argv=None):
         p.add_argument("--exclude", nargs="+", default=[], metavar="ID", help="activity IDs to leave out")
         p.add_argument("--boot", type=int, default=200, help="bootstrap resamples of sessions (default 200)")
         p.add_argument("--seed", type=int, default=0)
-        p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="processes for the bootstrap")
+        p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="processes for the multistart, cross-validation and bootstrap")
         p.add_argument("--robust", action="store_true", help="soft-L1 loss (4 bpm scale), for wrist HR with glitches")
         p.add_argument("--no-slow", action="store_true", help="switch off the slow stage")
         p.add_argument("--no-cv", action="store_true", help="skip the held-out error estimate")
@@ -145,13 +145,13 @@ def main(argv=None):
     span_txt = f"{sessions[0].start:%Y-%m-%d} to {sessions[-1].start:%Y-%m-%d}"
     print(f"fitting {len(sessions)} {args.kind}s from {span_txt}", flush=True)
 
-    f = fit(model, sessions, w, fix=fix, **loss)
+    f = fit(model, sessions, w, fix=fix, workers=args.workers, **loss)
     print(f"bootstrap: {args.boot} resamples on {args.workers} worker(s)", flush=True)
     f.ensemble = bootstrap(model, sessions, f, n=args.boot, seed=args.seed, workers=args.workers, groups=groups)
     cv = cv_by = None
     if not args.no_cv:
         print("cross-validation", flush=True)
-        _, preds = cross_validate(model, sessions, w, fix=fix, **loss)
+        _, preds = cross_validate(model, sessions, w, fix=fix, workers=args.workers, **loss)
         err2 = np.array([np.mean(scored(s, p) ** 2) for s, p in zip(sessions, preds)])
         cv = float(np.sqrt(np.sum(w * err2) / np.sum(w)))
         if joint:
