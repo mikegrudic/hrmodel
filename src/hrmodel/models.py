@@ -301,11 +301,11 @@ def _kernel_jac(model, theta, h, s, P, dP, tau_dn, cols):
     k, tau, d, p_d, tau_w = theta[:5]
     _, J = _sensitivities(s.dt, s.gap, s.reset, s.hr, P, dP, h, s.seg, s.n_seg, k, tau, tau_dn, d, p_d, tau_w,
                           float(_beta(model, theta)))  # fmt: skip
-    Jt = np.zeros((len(s.t), len(cols)))
+    nk = N_CORE + dP.shape[1]
+    pick = np.zeros((nk, len(cols)))
     for j, cs in enumerate(cols):
-        for c in cs:
-            Jt[:, j] += J[:, c]
-    return Jt, J[:, N_CORE + dP.shape[1] :]
+        pick[list(cs), j] = 1.0
+    return J[:, :nk] @ pick, J[:, nk:]
 
 
 def _run_cols(n_effort, tau_hr):
