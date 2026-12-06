@@ -86,6 +86,7 @@ def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w, tau_dn=None, *
 def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
     # HR_eq is constant over a step, so HR cannot cross it within one: the side it starts on picks the time
     # constant exactly. A time constant that depends on HR is frozen at the start of the step.
+    # The exponentials of a step length are kept while it repeats (records are mostly 1 s apart), bit for bit.
     n = len(dt)
     hr = np.empty(n)
     W = np.empty(n)
@@ -94,22 +95,35 @@ def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_
         if not np.isnan(hr_obs[i]):
             x = hr_obs[i]
             break
+    dt_w = dt_up = dt_dn = np.nan
+    e = a_up = a_dn = 0.0
     for i in range(n):
         if reset[i]:
             w *= np.exp(-gap[i] / tau_w)
             if not np.isnan(hr_obs[i]):
                 x = hr_obs[i]
         else:
-            e = np.exp(-dt[i] / tau_w)
+            if dt[i] != dt_w:
+                dt_w, e = dt[i], np.exp(-dt[i] / tau_w)
             w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
             eq = h[i] + k * P[i] + d * w
-            tc = tau_dn if eq < x else tau
+            down = eq < x
             if beta_tau != 0.0:
-                tc *= np.exp(beta_tau * (x - TAU_HR_REF) / 10.0)
-            x += (eq - x) * (1.0 - np.exp(-dt[i] / tc))
+                tc = (tau_dn if down else tau) * np.exp(beta_tau * (x - TAU_HR_REF) / 10.0)
+                a = 1.0 - np.exp(-dt[i] / tc)
+            elif down:
+                if dt[i] != dt_dn:
+                    dt_dn, a_dn = dt[i], 1.0 - np.exp(-dt[i] / tau_dn)
+                a = a_dn
+            else:
+                if dt[i] != dt_up:
+                    dt_up, a_up = dt[i], 1.0 - np.exp(-dt[i] / tau)
+                a = a_up
+            x += (eq - x) * a
         hr[i] = x
         W[i] = w
     return hr, W
+
 
 
 def quad_f(a, b, c, grade_pct):

@@ -362,6 +362,51 @@ def test_long_steps_match_substeps():
     assert np.allclose(y, ref, rtol=0, atol=1e-9)
 
 
+@njit
+def _simulate_every_exp(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
+    """The kernel before it kept the exponentials of a repeated step length (hrmodel 8da0345), arithmetic
+    unchanged."""
+    n = len(dt)
+    hr = np.empty(n)
+    W = np.empty(n)
+    x, w = np.nan, 0.0
+    for i in range(n):
+        if not np.isnan(hr_obs[i]):
+            x = hr_obs[i]
+            break
+    for i in range(n):
+        if reset[i]:
+            w *= np.exp(-gap[i] / tau_w)
+            if not np.isnan(hr_obs[i]):
+                x = hr_obs[i]
+        else:
+            e = np.exp(-dt[i] / tau_w)
+            w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
+            eq = h[i] + k * P[i] + d * w
+            tc = tau_dn if eq < x else tau
+            if beta_tau != 0.0:
+                tc *= np.exp(beta_tau * (x - 145.0) / 10.0)
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / tc))
+        hr[i] = x
+        W[i] = w
+    return hr, W
+
+
+@pytest.mark.parametrize("tau_dn, beta", [(45.0, 0.0), (90.0, 0.0), (45.0, 0.3), (90.0, -0.2)])
+def test_kept_exponentials_unchanged_bit_for_bit(tau_dn, beta):
+    """Records 1 s apart with runs of other step lengths and pauses: HR and W as before, bit for bit."""
+    rng = np.random.default_rng(4)
+    n = 3000
+    t = np.cumsum(np.where(rng.random(n) < 0.7, 1.0, rng.choice([2.0, 3.0, 7.0, 45.0], n)))
+    s, P = mixed_session(n)
+    s = make_session(t, s.hr, s.channels)
+    h = np.full(n, 95.0)
+    assert s.reset.sum() > 5 and len(np.unique(s.dt)) > 3
+    old = _simulate_every_exp(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, tau_dn, 0.02, 2.0, 700.0, beta)
+    new = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0, tau_dn, beta_tau=beta)
+    assert np.array_equal(old[0], new[0]) and np.array_equal(old[1], new[1])
+
+
 def test_baseline_per_sample():
     m = RunGapModel()
     s = planned({"v": np.full(4000, 3.0), "g": np.zeros(4000)}, n=4000)
