@@ -4,11 +4,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_fit import JOINT, JOINT_S, RUN, TRUE_SLOW, synth_joint, synth_runs, synth_scaled
+from test_fit import JOINT, JOINT_S, RUN, TRUE_SLOW, synth_joint, synth_runs, synth_scaled, synth_tau_hr
 
 from hrmodel import report
 from hrmodel.cli import main, parse
 from hrmodel.fit import bootstrap, fit, grade_curve_table, jackknife
+from hrmodel.models import RunGapModel
 
 LOCAL = Path(__file__).resolve().parent / "local"
 
@@ -85,6 +86,26 @@ def test_joint_report_with_trail_scale(tmp_path):
     assert "| s_t |" in md and "Road-equivalent effort of trail running is s_t x" in md
 
 
+def test_tau_hr_report(tmp_path, fitted):
+    """With tau_hr, the report gives beta_tau's meaning and tau's as the value at 145 bpm; without, neither."""
+    model = RunGapModel(tau_hr=True)
+    ss, _ = synth_tau_hr("run", 4, 7, 0.3)
+    f = fit(model, ss, fix=TRUE_SLOW)
+    f.ensemble = jackknife(f)
+    report.write_markdown(tmp_path / "t.md", model, f, report.quantities(model, f), dict(title="t", facts={}))
+    md = (tmp_path / "t.md").read_text()
+    assert "| beta_tau |" in md and "tau(HR) = tau exp(beta_tau (HR - 145) / 10)" in md
+    assert "fast response at HR 145 bpm" in md
+    _, plain = fitted
+    report.write_markdown(tmp_path / "p.md", RUN, plain, report.quantities(RUN, plain), dict(title="t", facts={}))
+    assert "145" not in (tmp_path / "p.md").read_text()
+
+
+def test_tau_hr_flag():
+    assert parse(["run", "--data", "x", "--tau-hr"]).tau_hr and parse(["ride", "--data", "x", "--tau-hr"]).tau_hr
+    assert not parse(["ride", "--data", "x"]).tau_hr
+
+
 def test_trail_scale_needs_joint(tmp_path):
     with pytest.raises(SystemExit, match="--surface joint"):
         main(["run", "--data", str(tmp_path), "--trail-scale", "--out", str(tmp_path / "x")])
@@ -101,16 +122,17 @@ def test_too_few_sessions_exits(tmp_path):
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("kind", ["run", "ride"])
-def test_cli_end_to_end(kind, tmp_path):
+@pytest.mark.parametrize("kind, tau_hr", [("run", False), ("ride", False), ("ride", True)])
+def test_cli_end_to_end(kind, tau_hr, tmp_path):
     data = LOCAL / "model_fit"
     if not data.exists():
         pytest.skip("model_fit/ not present; see tests/tools/make_model_goldens.py")
     out = tmp_path / "out" / kind
     main([kind, "--data", str(data), "--until", "2026-12-01", "--boot", "5", "--workers", "1", "--no-cv",
-          "--cache", str(tmp_path / "cache"), "--out", str(out)])
+          "--cache", str(tmp_path / "cache"), "--out", str(out)] + ["--tau-hr"] * tau_hr)  # fmt: skip
     md = Path(f"{out}.md").read_text()
     assert "| k |" in md and "| h_typ |" in md
+    assert ("| beta_tau |" in md) == tau_hr and ("| tau_dn |" in md) == (kind == "ride" and not tau_hr)
     assert Path(f"{out}_draws.csv").exists() and Path(f"{out}_sessions.csv").exists()
     assert Path(f"{out}_gapcurve.dat").exists() == (kind == "run")
 

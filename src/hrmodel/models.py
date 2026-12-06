@@ -9,6 +9,9 @@ with h a per-session (or per-segment) baseline and P the effort: grade-adjusted 
 cadence term for rides. W is a slow stage that makes HR creep up through a sustained effort and linger after it.
 Falling HR has its own time constant tau_dn in the ride model; in the run model tau_dn = tau. The joint road +
 trail run model gives each surface its own grade curve and, optionally, trail's effort a scale s_t.
+
+With the option tau_hr, the fast time constant depends on HR instead: tau * exp(beta_tau (HR - 145) / 10) both ways,
+tau being its value at 145 bpm. beta_tau is the last parameter, and a ride model with it has no tau_dn.
 """
 
 import importlib.util
@@ -65,16 +68,21 @@ class HRModel:
         raise NotImplementedError("a model must define predict(theta, h, s)")
 
 
-def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w, tau_dn=None):
+TAU_HR_REF = 145.0  # bpm; with tau_hr, tau is the fast time constant at this HR
+
+
+def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w, tau_dn=None, *, beta_tau=0.0):
     """HR and slow-stage state W, stepped exactly for piecewise-constant P. h is per sample. tau_dn (default
-    tau) is the time constant while HR is above its equilibrium."""
-    return _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau if tau_dn is None else tau_dn, d, p_d, tau_w)
+    tau) is the time constant while HR is above its equilibrium. beta_tau scales the time constant by
+    exp(beta_tau (HR - TAU_HR_REF) / 10), with HR held at its value at the start of each step."""
+    tau_dn = tau if tau_dn is None else tau_dn
+    return _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, float(beta_tau))
 
 
 @njit(cache=True)
-def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w):
+def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
     # HR_eq is constant over a step, so HR cannot cross it within one: the side it starts on picks the time
-    # constant exactly.
+    # constant exactly. A time constant that depends on HR is frozen at the start of the step.
     n = len(dt)
     hr = np.empty(n)
     W = np.empty(n)
@@ -92,7 +100,10 @@ def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w):
             e = np.exp(-dt[i] / tau_w)
             w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
             eq = h[i] + k * P[i] + d * w
-            x += (eq - x) * (1.0 - np.exp(-dt[i] / (tau_dn if eq < x else tau)))
+            tc = tau_dn if eq < x else tau
+            if beta_tau != 0.0:
+                tc *= np.exp(beta_tau * (x - TAU_HR_REF) / 10.0)
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / tc))
         hr[i] = x
         W[i] = w
     return hr, W
@@ -107,18 +118,30 @@ def quad_f(a, b, c, grade_pct):
 PACE_10, PACE_8 = 1609.344 / 600, 1609.344 / 480  # 10:00 and 8:00 per mile, m/s
 
 
+def beta_tau_param():
+    """The HR dependence of the fast time constant, per 10 bpm (option tau_hr)."""
+    return Param("beta_tau", 0.15, -0.5, 1.0)
+
+
+def _beta(model, theta):
+    return theta[-1] if getattr(model, "tau_hr", False) else 0.0
+
+
 class RunGapModel(HRModel):
     """Runs: P = v * f(g) with f the quadratic grade factor (a, b, c), or a fixed curve f(grade_pct) when given
     (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d and
-    tau_w, which are then unidentified."""
+    tau_w, which are then unidentified. tau_hr: the fast time constant depends on HR (beta_tau, last)."""
 
     version = 1
     channels = ("v", "g")
 
-    def __init__(self, curve=None):
+    def __init__(self, curve=None, tau_hr=False):
         self.curve = curve
+        self.tau_hr = bool(tau_hr)
         self.name = "run_gap" if curve is None else "run_gap_fixed_curve"
         self.options = {} if curve is None else {"curve": getattr(curve, "__name__", repr(curve))}
+        if self.tau_hr:  # off: as fits made before the option
+            self.options["tau_hr"] = True
         p = [
             Param("k", 12.0, 0.0, 100.0),
             Param("tau", 45.0, 5.0, 300.0),
@@ -128,6 +151,8 @@ class RunGapModel(HRModel):
         ]
         if curve is None:
             p += [Param("a", 3.0, -50.0, 50.0), Param("b", 12.0, -200.0, 200.0), Param("c", 12.0, -200.0, 200.0)]
+        if self.tau_hr:
+            p.append(beta_tau_param())
         self.params = tuple(p)
 
     def grade_factor(self, theta, grade_pct):
@@ -138,7 +163,7 @@ class RunGapModel(HRModel):
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
         P = s.channels["v"] * self.grade_factor(theta, s.channels["g"])
-        return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w)[0]
+        return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, beta_tau=_beta(self, theta))[0]
 
     def derived(self, theta, h_typ):
         """Steady-state HR at 10:00 and 8:00/mi GAP, their difference, the fraction of it on the fast timescale,
@@ -166,7 +191,7 @@ class RunGapSurfacesModel(HRModel):
 
     With trail_scale, trail's effort is P = s_t v f_t(g): s_t is the effort of flat trail running relative to road
     at the same speed (1: the same), the multiplicative part of trail's difference, as the trail offset is the
-    additive part. f_t still passes through 1 at g = 0, so grade_factor stays grade-only."""
+    additive part. f_t still passes through 1 at g = 0, so grade_factor stays grade-only. tau_hr as in run_gap."""
 
     name = "run_gap_surfaces"
     version = 1
@@ -174,12 +199,13 @@ class RunGapSurfacesModel(HRModel):
     CURVE = {"road": 5, "trail": 8}  # index of each surface's a in theta
     S_T = 11  # index of s_t, with trail_scale
 
-    def __init__(self, trail_scale=False):
-        self.trail_scale = bool(trail_scale)
-        self.options = {"trail_scale": True} if self.trail_scale else {}  # off: as fits made before the option
+    def __init__(self, trail_scale=False, tau_hr=False):
+        self.trail_scale, self.tau_hr = bool(trail_scale), bool(tau_hr)
+        # each option off: as fits made before it
+        self.options = {k: True for k, on in (("trail_scale", self.trail_scale), ("tau_hr", self.tau_hr)) if on}
         curve = (Param("a_t", 3.0, -50.0, 50.0), Param("b_t", 12.0, -200.0, 200.0), Param("c_t", 12.0, -200.0, 200.0))
         scale = (Param("s_t", 1.0, 0.5, 2.0),) if self.trail_scale else ()
-        self.params = RunGapModel().params + curve + scale
+        self.params = RunGapModel().params + curve + scale + ((beta_tau_param(),) if self.tau_hr else ())
 
     def grade_factor(self, theta, grade_pct, surface="road"):
         if surface not in self.CURVE:
@@ -196,13 +222,14 @@ class RunGapSurfacesModel(HRModel):
         g = s.channels["g"]
         trail = self.scale(theta, "trail") * self.grade_factor(theta, g, "trail")
         f = np.where(s.channels["trail"] > 0.5, trail, self.grade_factor(theta, g))
-        return simulate(s.dt, s.gap, s.reset, s.hr, s.channels["v"] * f, h, k, tau, d, p_d, tau_w)[0]
+        P = s.channels["v"] * f
+        return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, beta_tau=_beta(self, theta))[0]
 
     def absent(self, sessions):
         """{name: x0} of the parameters only a surface none of the sessions is on determines (its curve, and s_t
         for trail): no data determine them, so a fit should hold them (fit's fix)."""
         on = {"trail" if s.channels["trail"][0] > 0.5 else "road" for s in sessions}
-        own = {"road": self.params[5:8], "trail": self.params[8:]}
+        own = {"road": self.params[5:8], "trail": self.params[8 : self.S_T + self.trail_scale]}
         return {p.name: p.x0 for surface, ps in own.items() if surface not in on for p in ps}
 
     def derived(self, theta, h_typ, surface="road"):
@@ -236,16 +263,23 @@ class RidePowerModel(HRModel):
     """Rides: P = (power + cadence term) / 100 W. cad_form None drops the cadence term. Without threshold the
     slow stage builds from zero power (p_d = 0); held-out error has not supported freeing it. With slow_fall,
     HR falls with its own time constant tau_dn, which held-out error supports; without it tau_dn is held and
-    tau applies both ways."""
+    tau applies both ways. tau_hr replaces tau_dn: the fast time constant depends on HR, both ways, with
+    beta_tau in tau_dn's place; slow_fall then defaults to, and must be, False."""
 
     name = "ride_power"
     version = 2
     channels = ("w", "cad")
 
-    def __init__(self, cad_form="linear", threshold=False, slow_fall=True):
+    def __init__(self, cad_form="linear", threshold=False, slow_fall=None, tau_hr=False):
         if cad_form is not None and cad_form not in CAD_FORMS:
             raise ValueError(f"cad_form must be one of {CAD_FORMS} or None")
+        self.tau_hr = bool(tau_hr)
+        slow_fall = not self.tau_hr if slow_fall is None else bool(slow_fall)
+        if slow_fall and self.tau_hr:
+            raise ValueError("slow_fall and tau_hr exclude each other: with tau_hr, tau(HR) applies to falling HR")
         self.options = dict(cad_form=cad_form, threshold=threshold, slow_fall=slow_fall)
+        if self.tau_hr:  # off: as fits made before the option
+            self.options["tau_hr"] = True
         self.cad_form = cad_form or "linear"  # with c_cad held at 0 the linear term is exactly zero
         self.params = (
             Param("k", 15.0, 0.0, 100.0),
@@ -255,7 +289,7 @@ class RidePowerModel(HRModel):
             Param("tau_w", 600.0, 60.0, 14400.0, starts=(300.0, 1800.0, 5400.0)),
             Param("c_cad", 0.0, -10.0, 10.0, free=cad_form is not None),
             Param("c_cad2", 0.0, -1.0, 1.0, free=cad_form == "quad"),
-            Param("tau_dn", 40.0, 5.0, 600.0, free=slow_fall),
+            beta_tau_param() if self.tau_hr else Param("tau_dn", 40.0, 5.0, 600.0, free=slow_fall),
         )
 
     def power(self, theta, s):
@@ -264,7 +298,8 @@ class RidePowerModel(HRModel):
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
         tau_dn = theta[7] if self.options["slow_fall"] else tau
-        return simulate(s.dt, s.gap, s.reset, s.hr, self.power(theta, s), h, k, tau, d, p_d, tau_w, tau_dn)[0]
+        P = self.power(theta, s)
+        return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, tau_dn, beta_tau=_beta(self, theta))[0]
 
     def derived(self, theta, h_typ):
         """Steady-state HR at 150, 200 and 250 W (cadence at CAD_REF), the 200-250 W rise, and the fraction of

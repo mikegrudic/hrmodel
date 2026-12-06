@@ -1,4 +1,5 @@
 import copy
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from hrmodel.fit import (
     typical_by,
     weighted_median,
 )
-from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel, RunGapSurfacesModel
+from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel, RunGapSurfacesModel, quad_f
 from hrmodel.sessions import load_ride, load_run, make_session, split_segments
 
 LOCAL = Path(__file__).resolve().parent / "local"
@@ -342,6 +343,84 @@ def test_warm_start_from_a_version_1_ride_fit(tmp_path, rides):
     assert warm.model_version == 2 and warm.names == RIDE.names
     assert warm.cost <= cold.cost * (1 + 1e-6)
     assert np.allclose(warm.theta, cold.theta, rtol=1e-3)
+
+
+# --- the fast time constant as a function of HR (tau_hr) -------------------------------------------------------
+
+
+def hr_tau_hr(t, P, h, hr0, k, tau, beta, d, p_d, tau_w, sub=20):
+    """HR with time constant tau exp(beta (HR - 145) / 10), recomputed every 1/sub of a step: written apart from
+    hrmodel's kernel, which holds it over each step, so the data do not come from the code under test."""
+    x, w = hr0, 0.0
+    out = [x]
+    for i in range(1, len(t)):
+        dt = t[i] - t[i - 1]
+        e = math.exp(-dt / tau_w)
+        w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
+        eq = h + k * P[i] + d * w
+        for _ in range(sub):
+            x = eq + (x - eq) * math.exp(-dt / sub / (tau * math.exp(beta * (x - 145.0) / 10.0)))
+        out.append(x)
+    return np.array(out)
+
+
+def synth_tau_hr(kind, n, seed, beta):
+    """Sessions whose HR spans about 120 to 175 bpm, from hr_tau_hr at the run model's TRUE (runs) or RIDE_TRUE
+    (rides) with tau taken at 145 bpm, noise sd 0.5. Returns (sessions, theta of the tau_hr model)."""
+    rng = np.random.default_rng(seed)
+    out = []
+    th = np.r_[TRUE, beta] if kind == "run" else np.r_[RIDE_TRUE[:7], beta]
+    for i in range(n):
+        t = np.arange(2400.0)
+        effort = np.repeat(rng.uniform(0.3, 1.0, 12), 200)
+        hr = np.full(len(t), np.nan)
+        if kind == "run":
+            ch = {"v": 1.5 + 2.5 * effort, "g": 6 * np.sin(2 * np.pi * t / 600 + rng.uniform(0, 6))}
+            P = ch["v"] * quad_f(*TRUE[5:8], ch["g"])
+        else:
+            ch = {"w": 330 * effort, "cad": np.repeat(rng.uniform(70, 100, 12), 200)}
+            P = (ch["w"] + th[5] * (ch["cad"] - 80)) / 100
+        s = make_session(t, hr, ch, id=f"t{i}", start=T0 + timedelta(days=i))
+        s.hr = hr_tau_hr(t, P, 95.0 + 2 * i, 110.0, th[0], th[1], beta, *th[2:5]) + 0.5 * rng.standard_normal(len(t))
+        out.append(s)
+    return out, th
+
+
+@pytest.mark.parametrize("kind", ["run", "ride"])
+def test_tau_hr_recovery(kind):
+    """A known beta_tau is recovered with its sign, and tau at 145 bpm with it; the model without the option, or
+    with beta_tau ignored, fits these data measurably worse."""
+    model = RunGapModel(tau_hr=True) if kind == "run" else RidePowerModel(tau_hr=True)
+    ss, th = synth_tau_hr(kind, 4, 7, 0.3)
+    fix = TRUE_SLOW if kind == "run" else {}
+    f = fit(model, ss, fix=fix)
+    got = dict(zip(f.names, f.theta))
+    assert got["beta_tau"] == pytest.approx(0.3, abs=0.03)
+    assert got["tau"] == pytest.approx(th[1], rel=0.05)
+    assert np.all(f.rms < 0.6)
+    one = fit(RunGapModel() if kind == "run" else RidePowerModel(slow_fall=False), ss, fix=fix)
+    assert np.median(one.rms) > 1.5 * np.median(f.rms)
+
+
+def test_tau_hr_fits_round_trip_and_old_fits_rebuild(tmp_path, rides):
+    """A fit's stored options rebuild its model: one made before tau_hr existed the option-off model, predicting
+    as the fit did bit for bit; one made with it, the tau_hr model."""
+    import json
+
+    old = fit(RIDE, rides)
+    old.save(tmp_path / "old")
+    res = json.loads((tmp_path / "old" / "result.json").read_text())
+    assert res["model"]["options"] == {"cad_form": "linear", "threshold": False, "slow_fall": True}
+    g = Fit.load(tmp_path / "old")
+    m = RidePowerModel(**g.model_options)
+    assert m.names == g.names and not m.tau_hr
+    assert all(np.array_equal(m.predict(g.theta, h[s.seg], s), p) for h, s, p in zip(g.h, rides, old.pred))
+
+    new = fit(RidePowerModel(tau_hr=True), rides, start=dict(zip(g.names, g.theta)), multistart=False)
+    new.save(tmp_path / "new")
+    g = Fit.load(tmp_path / "new")
+    assert g.model_options["tau_hr"] and RidePowerModel(**g.model_options).names == g.names
+    assert g.names[-1] == "beta_tau" and g.model_version == 2
 
 
 @pytest.mark.slow

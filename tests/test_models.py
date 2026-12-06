@@ -136,6 +136,124 @@ def test_run_predictions_unchanged_bit_for_bit():
     assert np.array_equal(m.predict(RUN_THETA, h, s), old)
 
 
+@njit
+def _simulate_two_tau(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w):
+    """The kernel before tau_hr (hrmodel a9d3751), with its arithmetic unchanged."""
+    n = len(dt)
+    hr = np.empty(n)
+    W = np.empty(n)
+    x, w = np.nan, 0.0
+    for i in range(n):
+        if not np.isnan(hr_obs[i]):
+            x = hr_obs[i]
+            break
+    for i in range(n):
+        if reset[i]:
+            w *= np.exp(-gap[i] / tau_w)
+            if not np.isnan(hr_obs[i]):
+                x = hr_obs[i]
+        else:
+            e = np.exp(-dt[i] / tau_w)
+            w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
+            eq = h[i] + k * P[i] + d * w
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / (tau_dn if eq < x else tau)))
+        hr[i] = x
+        W[i] = w
+    return hr, W
+
+
+def ride_session(seed):
+    s, P = mixed_session(seed=seed)
+    return make_session(s.t, s.hr, {"w": 60 * P, "cad": 85 + 10 * np.sin(s.t / 50)}), P
+
+
+def test_tau_hr_off_predictions_unchanged_bit_for_bit():
+    """Without tau_hr, the ride model (tau_dn) and simulate predict as before the option existed."""
+    s, _ = ride_session(2)
+    m = RidePowerModel()
+    h = np.full(len(s.t), 95.0)
+    P = m.power(RIDE_THETA, s)
+    k, tau, d, p_d, tau_w = RIDE_THETA[:5]
+    old = _simulate_two_tau(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, RIDE_THETA[7], d, p_d, tau_w)
+    assert np.array_equal(m.predict(RIDE_THETA, h, s), old[0])
+    new = simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, RIDE_THETA[7])
+    assert np.array_equal(new[0], old[0]) and np.array_equal(new[1], old[1])
+
+
+@pytest.mark.parametrize(
+    "on, off, theta",
+    [
+        (RunGapModel(tau_hr=True), RunGapModel(), RUN_THETA),
+        (RunGapSurfacesModel(tau_hr=True), RunGapSurfacesModel(), JOINT_THETA),
+        (RidePowerModel(tau_hr=True), RidePowerModel(slow_fall=False), RIDE_THETA),
+    ],
+)
+def test_tau_hr_at_zero_is_one_tau(on, off, theta):
+    """At beta_tau = 0 the option-on model is the one-tau model bit for bit; beta_tau changes it."""
+    s, _ = ride_session(3) if "w" in on.channels else mixed_session(seed=3)
+    s.channels["trail"] = np.ones(len(s.t))
+    h = np.full(len(s.t), 95.0)
+    th = np.r_[theta[: len(on.names) - 1], 0.0]
+    assert np.array_equal(on.predict(th, h, s), off.predict(theta, h, s))
+    th[-1] = 0.3
+    assert np.max(np.abs(on.predict(th, h, s) - off.predict(theta, h, s))) > 1.0
+
+
+def test_tau_hr_is_frozen_at_the_start_of_each_step():
+    """One 5 s step relaxes with tau exp(beta_tau (HR - 145) / 10) at the HR it starts from, falling or rising."""
+    k, tau, beta = 15.0, 40.0, 0.3
+    for hr0, P, eq in ((155.0, 0.0, 100.0), (145.0, 0.0, 100.0), (125.0, 4.0, 160.0)):
+        s = make_session(np.array([0.0, 5.0]), np.array([hr0, np.nan]), {})
+        y = simulate(s.dt, s.gap, s.reset, s.hr, np.full(2, P), np.full(2, 100.0), k, tau, 0.0, 0.0, 600.0,
+                     beta_tau=beta)[0]  # fmt: skip
+        tc = tau * np.exp(beta * (hr0 - 145) / 10)
+        assert y[1] == pytest.approx(eq + (hr0 - eq) * np.exp(-5 / tc), rel=0, abs=1e-12)
+
+
+def test_tau_hr_option():
+    """Off (the default), each model is the one fits were made with before the option: its parameters, options and
+    version. On, beta_tau comes last; on rides it takes tau_dn's place, and slow_fall cannot be on with it."""
+    run, joint, ride = RunGapModel(tau_hr=True), RunGapSurfacesModel(True, tau_hr=True), RidePowerModel(tau_hr=True)
+    assert RunGapModel().names == ("k", "tau", "d", "p_d", "tau_w", "a", "b", "c") and RunGapModel().options == {}
+    assert run.names == (*RunGapModel().names, "beta_tau") and run.options == {"tau_hr": True}
+    assert joint.names == (*RunGapSurfacesModel(True).names, "beta_tau")
+    assert joint.options == {"trail_scale": True, "tau_hr": True}
+    assert RidePowerModel().names[-1] == "tau_dn"
+    assert ride.names == (*RidePowerModel().names[:7], "beta_tau") and "tau_dn" not in ride.names
+    assert ride.options == {"cad_form": "linear", "threshold": False, "slow_fall": False, "tau_hr": True}
+    assert [m.version for m in (run, joint, ride)] == [RunGapModel.version, 1, 2]
+    for m in (run, joint, ride):
+        assert type(m)(**m.options).names == m.names
+    assert RunGapModel(curve=lambda g: g * 0 + 1, tau_hr=True).names[-1] == "beta_tau"
+    with pytest.raises(ValueError, match="exclude"):
+        RidePowerModel(slow_fall=True, tau_hr=True)
+
+
+@pytest.mark.parametrize(
+    "cls, stored",
+    [
+        (RunGapModel, {}),
+        (RunGapSurfacesModel, {}),
+        (RunGapSurfacesModel, {"trail_scale": True}),
+        (RidePowerModel, {"cad_form": "linear", "threshold": False, "slow_fall": True}),
+        (RidePowerModel, {"cad_form": None, "threshold": True, "slow_fall": False}),
+    ],
+)
+def test_old_options_rebuild_the_model_without_tau_hr(cls, stored):
+    """Options stored by fits made before tau_hr rebuild the option-off model, with the options they had."""
+    m = cls(**stored)
+    assert not m.tau_hr and "beta_tau" not in m.names and m.options == stored
+
+
+def test_joint_tau_hr_is_not_held_with_a_surface():
+    j = RunGapSurfacesModel(trail_scale=True, tau_hr=True)
+    road = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.zeros(10)}, n=10)
+    trail = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.ones(10)}, n=10)
+    assert j.absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0, "s_t": 1.0}
+    assert j.absent([trail]) == {"a": 3.0, "b": 12.0, "c": 12.0}
+    assert RunGapSurfacesModel(tau_hr=True).absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0}
+
+
 def test_joint_model_runs_each_surface_on_its_curve():
     """trail 0 is run_gap with (a, b, c), trail 1 run_gap with (a_t, b_t, c_t), bit for bit; a session can mix."""
     s, _ = mixed_session(seed=1)
@@ -287,7 +405,8 @@ def test_ride_options_set_free_parameters():
 @pytest.mark.parametrize(
     "model",
     [RunGapModel(), RunGapSurfacesModel(), RunGapSurfacesModel(trail_scale=True), RidePowerModel(),
-     RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False)],
+     RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False), RunGapModel(tau_hr=True),
+     RunGapSurfacesModel(True, tau_hr=True), RidePowerModel(tau_hr=True)],
 )
 def test_check_model_passes_builtins(model):
     assert check_model(model) == []

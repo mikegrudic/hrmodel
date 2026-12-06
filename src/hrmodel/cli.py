@@ -1,9 +1,9 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
     hrmodel run  --data runs  [--surface road|trail|both|joint [--trail-scale]] [--window 91 | --exp 30]
-                 [--until 2026-12-01]
+                 [--until 2026-12-01] [--tau-hr]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
-                 [--no-slow-fall]
+                 [--no-slow-fall | --tau-hr]
 
 Add --garmin to download new activities into --data first. Writes <out>.md (parameter table), <out>_draws.csv
 (one row per bootstrap draw), <out>_sessions.csv (weight and baseline per session) and, for runs,
@@ -55,6 +55,9 @@ def parse(argv=None):
         p.add_argument("--robust", action="store_true", help="soft-L1 loss (4 bpm scale), for wrist HR with glitches")
         p.add_argument("--no-slow", action="store_true", help="switch off the slow stage")
         p.add_argument("--no-cv", action="store_true", help="skip the held-out error estimate")
+        p.add_argument("--tau-hr", action="store_true",
+                       help="the fast time constant depends on HR, both ways: tau exp(beta_tau (HR - 145) / 10)"
+                       + (", in place of tau_dn" if kind == "ride" else ""))
         p.add_argument("--cache", default=str(CACHE), help=f"decoded-FIT cache (default {CACHE})")
         p.add_argument("--out", help="output prefix (default hrmodel_<kind>[_<surface>]_<until date>)")
         if kind == "run":
@@ -124,12 +127,12 @@ def main(argv=None):
         groups = ["road" if s.sub_sport in ROAD else "trail" for s in sessions]
         for s, g in zip(sessions, groups):
             s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
-        model = RunGapSurfacesModel(trail_scale=args.trail_scale)
+        model = RunGapSurfacesModel(trail_scale=args.trail_scale, tau_hr=args.tau_hr)
     elif args.kind == "run":
-        model = RunGapModel()
+        model = RunGapModel(tau_hr=args.tau_hr)
     else:
         model = RidePowerModel(cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
-                               slow_fall=not args.no_slow_fall)  # fmt: skip
+                               slow_fall=not (args.no_slow_fall or args.tau_hr), tau_hr=args.tau_hr)  # fmt: skip
     fix = {"d": 0.0, "p_d": model.params[3].x0, "tau_w": model.params[4].x0} if args.no_slow else {}
     fix = {**fix, **(model.absent(sessions) if joint else {})} or None
     loss = dict(robust=args.robust)
@@ -163,6 +166,7 @@ def main(argv=None):
             "Loss": "soft-L1, 4 bpm scale" if args.robust else "least squares",
             **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on",
+            **({"Fast time constant": "tau(HR) = tau exp(beta_tau (HR - 145) / 10), both ways"} if args.tau_hr else {}),
             **({"Trail effort factor": "s_t fitted: trail effort P = s_t v f_t(g)"} if joint and args.trail_scale else {}),
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",
             **({"Held-out HR error by surface": f"{cv_by} bpm RMS"} if cv_by else {}),

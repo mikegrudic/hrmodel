@@ -7,7 +7,7 @@ Personal heart-rate models fit to your own activities:
 
 Both share one set of dynamics:
 
-    dHR/dt = (HR_eq - HR) / tau        (tau_dn instead while HR > HR_eq, rides)
+    dHR/dt = (HR_eq - HR) / tau        (tau_dn instead while HR > HR_eq, rides; tau(HR) with --tau-hr)
     HR_eq  = h + k * P + d * W
     dW/dt  = max(0, P - p_d) - W / tau_w
 
@@ -39,6 +39,24 @@ author's it came out at 84 ± 6 s against 58 ± 6 s for tau, and held-out error
 fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
 well determined. Runs keep one tau: their falls are mostly stops, and tau_dn
 gained nothing on road runs and was unstable on trail runs.
+
+With `--tau-hr` the fast time constant depends on heart rate, rising and
+falling alike:
+
+    tau(HR) = tau * exp(beta_tau * (HR - 145) / 10)
+
+tau is then its value at 145 bpm, and beta_tau its change per 10 bpm on a log
+scale. HR is taken at the start of each step (substeps changed nothing that
+mattered). On rides it replaces tau_dn. On four sets of the author's (131
+rides; 18 rides over 120 days; 65 road runs; 24 road runs over 91 days),
+held-out error fell by 0.09 to 0.23 bpm RMS against the model with tau_dn and
+by 0.12 to 0.31 against one tau. beta_tau came out 0.20 to 0.24 on rides and
+0.12 to 0.16 on runs: from 120 to 150 bpm, tau about doubles on rides and grows
+1.5-fold on runs. A separate tau_dn on top of it came within 25 % of tau and
+gained nothing on all the rides or on the runs (0.10 bpm on the 18 rides). k
+came out 9 to 23 % higher and the typical baseline 4 to 9 bpm lower. On the author's trail runs it
+helped too, by 0.08 to 0.12 bpm. The dependence is on absolute HR, so check it
+on your own data (the summary's held-out error) before relying on it.
 
 Uncertainties come from refitting to sessions resampled with replacement. The
 seconds within one session are too strongly correlated to count as independent.
@@ -85,6 +103,7 @@ Runs without altitude are skipped.
 | `--cad-form quad\|cubic\|none` | Cadence term shape (rides) |
 | `--threshold` | Fits p_d (rides) |
 | `--no-slow-fall` | One tau for falling HR as for rising, instead of fitting tau_dn (rides) |
+| `--tau-hr` | The fast time constant depends on HR, tau(HR) = tau exp(beta_tau (HR - 145) / 10); on rides in place of tau_dn |
 | `--boot N` | Number of bootstrap resamples (default 200) |
 | `--workers N` | Processes for the bootstrap |
 | `--no-cv` | Skips held-out error |
@@ -123,7 +142,8 @@ Decoded FIT files are cached in `~/.cache/hrmodel/decode` (`--cache`).
 The engine is importable on its own:
 - `hrmodel.sessions`: loading, cleaning and selecting activities.
 - `hrmodel.models`: the model contract plus `RunGapModel`, `RunGapSurfacesModel` (joint road + trail; reads a
-  session channel `trail`, 1 on trail and 0 on road; `trail_scale=True` adds s_t) and `RidePowerModel`.
+  session channel `trail`, 1 on trail and 0 on road; `trail_scale=True` adds s_t) and `RidePowerModel`. Each
+  takes `tau_hr=True` for tau(HR), which appends beta_tau (and, on rides, drops tau_dn).
 - `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
   baseline too), cross-validation, rolling fits and grade-curve tables.
 

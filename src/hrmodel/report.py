@@ -48,6 +48,11 @@ DERIVED = {
     "HR_200": f"bpm; steady-state HR at 200 W, {CAD_REF:.0f} rpm",
     "HR_250": f"bpm; steady-state HR at 250 W, {CAD_REF:.0f} rpm",
 }
+# in place of the model's own, under the option tau_hr
+TAU_HR = {
+    "tau": "s; time constant of the fast response at HR 145 bpm, rising and falling",
+    "beta_tau": "per 10 bpm; HR dependence of the fast time constant, tau(HR) = tau exp(beta_tau (HR - 145) / 10)",
+}
 MEANING["run_gap_surfaces"] = {
     **MEANING["run_gap"],
     **{k: MEANING["run_gap"][k].replace("grade curve", "road grade curve") for k in ("a", "b", "c")},
@@ -117,7 +122,8 @@ def write_markdown(path, model, fit, q, header, cv_rmse=None):
                 rows.append(f"| {n} | {_g(est)} | {_g(np.std(draws))} | {_g(lo)} to {_g(hi)} | {meanings(n)} |")
         return rows
 
-    lines += ["## Parameters", ""] + table(fit.names, lambda n: MEANING.get(model.name, {}).get(n, "")) + [""]
+    means = {**MEANING.get(model.name, {}), **(TAU_HR if getattr(model, "tau_hr", False) else {})}
+    lines += ["## Parameters", ""] + table(fit.names, lambda n: means.get(n, "")) + [""]
     lines += ["## Derived quantities (less correlated)", ""]
     lines += table([n for n in q if n not in fit.names], meaning) + [""]
     Path(path).write_text("\n".join(lines))
