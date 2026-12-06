@@ -21,12 +21,13 @@ MEANING = {
     },
     "ride_power": {
         "k": "bpm per 100 W; fast response",
-        "tau": "s; time constant of the fast response",
+        "tau": "s; time constant of the fast response while HR rises (both ways without slow_fall)",
         "d": "bpm per (100 W s); slow-stage gain",
         "p_d": "100 W; power above which the slow stage builds",
         "tau_w": "s; time constant of the slow stage",
         "c_cad": f"W per rpm above {CAD_REF:.0f} rpm; cost of pedaling faster",
         "c_cad2": "W per rpm^2; curvature of the cadence cost",
+        "tau_dn": "s; time constant of the fast response while HR falls (unused without slow_fall)",
     },
 }
 DERIVED = {

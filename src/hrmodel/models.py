@@ -2,10 +2,12 @@
 
 Both built-ins share one dynamics:
 
-    dHR/dt = (HR_eq - HR) / tau,   HR_eq = h + k * P + d * W,   dW/dt = max(0, P - p_d) - W / tau_w
+    dHR/dt = (HR_eq - HR) / (tau_dn if HR > HR_eq else tau),   HR_eq = h + k * P + d * W,
+    dW/dt = max(0, P - p_d) - W / tau_w
 
 with h a per-session (or per-segment) baseline and P the effort: grade-adjusted speed for runs, power plus a
 cadence term for rides. W is a slow stage that makes HR creep up through a sustained effort and linger after it.
+Falling HR has its own time constant tau_dn in the ride model; in the run model tau_dn = tau.
 """
 
 import importlib.util
@@ -62,9 +64,16 @@ class HRModel:
         raise NotImplementedError("a model must define predict(theta, h, s)")
 
 
+def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w, tau_dn=None):
+    """HR and slow-stage state W, stepped exactly for piecewise-constant P. h is per sample. tau_dn (default
+    tau) is the time constant while HR is above its equilibrium."""
+    return _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau if tau_dn is None else tau_dn, d, p_d, tau_w)
+
+
 @njit(cache=True)
-def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w):
-    """HR and slow-stage state W, stepped exactly for piecewise-constant P. h is per sample."""
+def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w):
+    # HR_eq is constant over a step, so HR cannot cross it within one: the side it starts on picks the time
+    # constant exactly.
     n = len(dt)
     hr = np.empty(n)
     W = np.empty(n)
@@ -82,7 +91,7 @@ def simulate(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w):
             e = np.exp(-dt[i] / tau_w)
             w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
             eq = h[i] + k * P[i] + d * w
-            x += (eq - x) * (1.0 - np.exp(-dt[i] / tau))
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / (tau_dn if eq < x else tau)))
         hr[i] = x
         W[i] = w
     return hr, W
@@ -162,16 +171,18 @@ def cadence_watts(c_cad, c_cad2, cad, form):
 
 class RidePowerModel(HRModel):
     """Rides: P = (power + cadence term) / 100 W. cad_form None drops the cadence term. Without threshold the
-    slow stage builds from zero power (p_d = 0); held-out error has not supported freeing it."""
+    slow stage builds from zero power (p_d = 0); held-out error has not supported freeing it. With slow_fall,
+    HR falls with its own time constant tau_dn, which held-out error supports; without it tau_dn is held and
+    tau applies both ways."""
 
     name = "ride_power"
-    version = 1
+    version = 2
     channels = ("w", "cad")
 
-    def __init__(self, cad_form="linear", threshold=False):
+    def __init__(self, cad_form="linear", threshold=False, slow_fall=True):
         if cad_form is not None and cad_form not in CAD_FORMS:
             raise ValueError(f"cad_form must be one of {CAD_FORMS} or None")
-        self.options = dict(cad_form=cad_form, threshold=threshold)
+        self.options = dict(cad_form=cad_form, threshold=threshold, slow_fall=slow_fall)
         self.cad_form = cad_form or "linear"  # with c_cad held at 0 the linear term is exactly zero
         self.params = (
             Param("k", 15.0, 0.0, 100.0),
@@ -181,6 +192,7 @@ class RidePowerModel(HRModel):
             Param("tau_w", 600.0, 60.0, 14400.0, starts=(300.0, 1800.0, 5400.0)),
             Param("c_cad", 0.0, -10.0, 10.0, free=cad_form is not None),
             Param("c_cad2", 0.0, -1.0, 1.0, free=cad_form == "quad"),
+            Param("tau_dn", 40.0, 5.0, 600.0, free=slow_fall),
         )
 
     def power(self, theta, s):
@@ -188,7 +200,8 @@ class RidePowerModel(HRModel):
 
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
-        return simulate(s.dt, s.gap, s.reset, s.hr, self.power(theta, s), h, k, tau, d, p_d, tau_w)[0]
+        tau_dn = theta[7] if self.options["slow_fall"] else tau
+        return simulate(s.dt, s.gap, s.reset, s.hr, self.power(theta, s), h, k, tau, d, p_d, tau_w, tau_dn)[0]
 
     def derived(self, theta, h_typ):
         """Steady-state HR at 150, 200 and 250 W (cadence at CAD_REF), the 200-250 W rise, and the fraction of

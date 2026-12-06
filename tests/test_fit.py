@@ -26,6 +26,9 @@ TRUE = np.array([12.0, 45.0, 0.02, 2.3, 700.0, 4.0, 15.0, 14.0])
 T0 = datetime(2026, 1, 1, 7, tzinfo=UTC)
 NO_SLOW = {"d": 0.0, "p_d": 2.5, "tau_w": 600.0}
 TRUE_SLOW = {"d": TRUE[2], "p_d": TRUE[3], "tau_w": TRUE[4]}  # fewer free parameters, no multistart
+RIDE = RidePowerModel()
+RIDE_TRUE = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.4, 0.0, 80.0])  # HR falls more slowly than it rises
+RIDE_LEGACY = RidePowerModel(slow_fall=False)  # the legacy script's ride model: one fast time constant
 
 
 def synth_runs(n, seed, minutes=45, noise=0.5, scatter_a=0.0, scatter_k=0.0, phi=0.0, step_s=None):
@@ -284,24 +287,59 @@ def test_save_load_roundtrip(tmp_path, base):
     assert set(res["sessions"][0]) == {"id", "date", "weight", "baseline", "rms"}
 
 
-def test_ride_model_fits():
-    rng = np.random.default_rng(4)
-    m = RidePowerModel()
-    true = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.4, 0.0])
+def synth_rides(n, seed):
+    """Rides simulated from the ride model at RIDE_TRUE: power and cadence steps every 200 s, noise sd 0.5."""
+    rng = np.random.default_rng(seed)
     ss = []
-    for i in range(4):
+    for i in range(n):
         t = np.arange(2400.0)
         w = np.repeat(rng.uniform(120, 280, 12), 200)
         cad = np.repeat(rng.uniform(70, 100, 12), 200)
         hr = np.full(len(t), np.nan)
         hr[0] = 110.0
         s = make_session(t, hr, {"w": w, "cad": cad}, id=f"b{i}", start=T0 + timedelta(days=i))
-        s.hr = m.predict(true, np.full(len(t), 90.0 + i), s) + 0.5 * rng.standard_normal(len(t))
+        s.hr = RIDE.predict(RIDE_TRUE, np.full(len(t), 90.0 + i), s) + 0.5 * rng.standard_normal(len(t))
         ss.append(s)
-    f = fit(m, ss)
-    assert f.free == ("k", "tau", "d", "tau_w", "c_cad")
-    assert np.allclose(f.theta[[0, 1, 5]], true[[0, 1, 5]], rtol=0.05)
+    return ss
+
+
+@pytest.fixture(scope="module")
+def rides():
+    return synth_rides(4, 4)
+
+
+def test_ride_model_fits(rides):
+    f = fit(RIDE, rides)
+    assert f.free == ("k", "tau", "d", "tau_w", "c_cad", "tau_dn")
+    assert np.allclose(f.theta[[0, 1, 5, 7]], RIDE_TRUE[[0, 1, 5, 7]], rtol=0.05)
     assert set(f.derived) == {"HR_150", "HR_200", "HR_250", "rise", "fast"}
+    # both time constants are recovered within their bootstrap spread, which is far smaller than their difference
+    sd = bootstrap(RIDE, rides, f, n=20, seed=0).draws.std(0)
+    for j in (1, 7):
+        assert abs(f.theta[j] - RIDE_TRUE[j]) < 2 * sd[j], RIDE.names[j]
+    assert RIDE_TRUE[7] - RIDE_TRUE[1] > 10 * (sd[1] + sd[7])
+
+
+def test_warm_start_from_a_version_1_ride_fit(tmp_path, rides):
+    """A stored fit of the ride model before tau_dn loads, and its parameters start a fit of today's model."""
+    import json
+
+    fit(RIDE_LEGACY, rides).save(tmp_path / "v1")
+    p = tmp_path / "v1" / "result.json"
+    res = json.loads(p.read_text())  # rewritten as version 1 stored it: no tau_dn, no slow_fall option
+    res["model"]["version"] = 1
+    del res["model"]["options"]["slow_fall"]
+    for k in ("names", "values"):
+        res["params"][k] = res["params"][k][:7]
+    p.write_text(json.dumps(res))
+
+    v1 = Fit.load(tmp_path / "v1")
+    assert (v1.model_name, v1.model_version) == ("ride_power", 1) and v1.names == RIDE.names[:7]
+    warm = fit(RIDE, rides, start=dict(zip(v1.names, v1.theta)), multistart=False)
+    cold = fit(RIDE, rides)
+    assert warm.model_version == 2 and warm.names == RIDE.names
+    assert warm.cost <= cold.cost * (1 + 1e-6)
+    assert np.allclose(warm.theta, cold.theta, rtol=1e-3)
 
 
 @pytest.mark.slow
@@ -346,7 +384,7 @@ def run_fit(run_golden):
 
 @pytest.fixture(scope="module")
 def ride_fit(ride_golden):
-    return fit(RidePowerModel(), ride_golden[1])
+    return fit(RIDE_LEGACY, ride_golden[1])
 
 
 @pytest.mark.local
@@ -367,16 +405,17 @@ def test_run_robust_fit_matches_legacy(run_golden):
 @pytest.mark.local
 def test_ride_fit_matches_legacy(ride_golden, ride_fit):
     z, _ = ride_golden
-    assert np.allclose(ride_fit.theta, z["theta"], rtol=1e-6, atol=0)
+    assert ride_fit.names[7] == "tau_dn" and "tau_dn" not in ride_fit.free
+    assert np.allclose(ride_fit.theta[:7], z["theta"], rtol=1e-6, atol=0)
     assert np.allclose(np.concatenate(ride_fit.h), z["h"], rtol=1e-6, atol=0)
     assert ride_fit.cost == pytest.approx(float(z["cost"]), rel=1e-6)
 
 
 @pytest.mark.local
 def test_bootstrap_matches_legacy(run_golden, run_fit, ride_golden, ride_fit):
-    for (z, ss), f, model in ((run_golden, run_fit, RUN), (ride_golden, ride_fit, RidePowerModel())):
+    for (z, ss), f, model in ((run_golden, run_fit, RUN), (ride_golden, ride_fit, RIDE_LEGACY)):
         ens = bootstrap(model, ss, f, n=len(z["boot"]), seed=0)
-        rows = np.column_stack([ens.draws, ens.h_typ])
+        rows = np.column_stack([ens.draws[:, : z["boot"].shape[1] - 1], ens.h_typ])  # the legacy ride has no tau_dn
         assert np.allclose(rows, z["boot"], rtol=1e-3, atol=0), model.name
 
 
@@ -388,7 +427,7 @@ def test_cross_validation_matches_legacy(run_golden, ride_golden):
     err, _ = cross_validate(RunGapModel(curve=lambda g: np.ones_like(g)), ss)
     assert np.allclose(err, z["cv_err_flat"], rtol=1e-6, atol=0)
     z, ss = ride_golden
-    err, _ = cross_validate(RidePowerModel(), ss)
+    err, _ = cross_validate(RIDE_LEGACY, ss)
     assert np.allclose(err, z["cv_err"], rtol=1e-6, atol=0)
 
 

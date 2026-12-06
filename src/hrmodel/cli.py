@@ -2,6 +2,7 @@
 
     hrmodel run  --data runs  [--surface road|trail|both] [--window 91 | --exp 30] [--until 2026-12-01]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
+                 [--no-slow-fall]
 
 Add --garmin to download new activities into --data first. Writes <out>.md (parameter table), <out>_draws.csv
 (one row per bootstrap draw), <out>_sessions.csv (weight and baseline per session) and, for runs,
@@ -63,6 +64,8 @@ def parse(argv=None):
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
             p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")
+            p.add_argument("--no-slow-fall", action="store_true",
+                           help="one fast time constant tau for falling HR as for rising, instead of fitting tau_dn")
     return ap.parse_args(argv)
 
 
@@ -109,7 +112,8 @@ def main(argv=None):
         sys.exit(f"only {len(sessions)} usable {args.kind}s in the window; need at least {MIN_SESSIONS}")
 
     model = RunGapModel() if args.kind == "run" else RidePowerModel(
-        cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold)
+        cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
+        slow_fall=not args.no_slow_fall)
     fix = {"d": 0.0, "p_d": model.params[3].x0, "tau_w": model.params[4].x0} if args.no_slow else None
     loss = dict(robust=args.robust)
     surface = f"_{args.surface}" if args.kind == "run" else ""

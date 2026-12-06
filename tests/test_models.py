@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from numba import njit
 
 from hrmodel.models import (
     HRModel,
@@ -10,11 +11,12 @@ from hrmodel.models import (
     check_model,
     load_model,
     quad_f,
+    simulate,
 )
 from hrmodel.sessions import make_session
 
 RUN_THETA = np.array([12.0, 45.0, 0.02, 2.3, 700.0, 4.0, 15.0, 14.0])
-RIDE_THETA = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.3, 0.0])
+RIDE_THETA = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.3, 0.0, 80.0])
 
 
 def planned(channels, n=1200, hr0=110.0):
@@ -46,6 +48,108 @@ def test_steady_state_matches_derived():
     s = planned({"v": np.full(n, 1609.344 / 600), "g": np.zeros(n)}, n=n)
     y = m.predict(RUN_THETA, np.full(n, 100.0), s)
     assert y[-1] == pytest.approx(m.derived(RUN_THETA, 100.0)["HR_10"], abs=1e-6)
+
+
+def test_ride_steady_state_matches_derived():
+    """Constant power at the reference cadence, from above the steady state: HR settles where derived says."""
+    m = RidePowerModel()
+    n = 20000
+    s = planned({"w": np.full(n, 200.0), "cad": np.full(n, 80.0)}, n=n, hr0=190.0)
+    y = m.predict(RIDE_THETA, np.full(n, 100.0), s)
+    assert y[-1] == pytest.approx(m.derived(RIDE_THETA, 100.0)["HR_200"], abs=1e-6)
+
+
+def test_ride_hr_falls_with_tau_dn_and_rises_with_tau():
+    """No effort and no slow stage: HR relaxes to h = 100 with tau_dn from above and tau from below."""
+    m = RidePowerModel()
+    theta = RIDE_THETA.copy()
+    theta[2] = 0.0
+    n = 600
+    ch = {"w": np.zeros(n), "cad": np.zeros(n)}
+    t = np.arange(n, dtype=float)
+    down = m.predict(theta, np.full(n, 100.0), planned(ch, n, hr0=150.0))
+    up = m.predict(theta, np.full(n, 100.0), planned(ch, n, hr0=80.0))
+    assert np.allclose(down, 100 + 50 * np.exp(-t / theta[7]), rtol=0, atol=1e-9)
+    assert np.allclose(up, 100 - 20 * np.exp(-t / theta[1]), rtol=0, atol=1e-9)
+    one = RidePowerModel(slow_fall=False).predict(theta, np.full(n, 100.0), planned(ch, n, hr0=150.0))
+    assert np.allclose(one, 100 + 50 * np.exp(-t / theta[1]), rtol=0, atol=1e-9)
+
+
+def mixed_session(n=1800, seed=0):
+    """Effort changing every 30 to 240 s, a pause and HR dropouts, so HR rises, falls and restarts."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(n, dtype=float)
+    t[n // 2 :] += 120
+    P = np.repeat(rng.uniform(0.5, 4.0, n), rng.integers(30, 240, n))[:n]
+    hr = 120 + 25 * np.sin(t / 300) + rng.normal(0, 2, n)
+    hr[rng.integers(0, n, 30)] = np.nan
+    s = make_session(t, hr, {"v": P, "g": 6 * np.sin(t / 200)})
+    return s, P
+
+
+def test_simulate_tau_dn_defaults_to_tau():
+    s, P = mixed_session()
+    h = np.full(len(s.t), 100.0)
+    a = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0)
+    b = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0, tau_dn=45.0)
+    c = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0, tau_dn=90.0)
+    assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+    assert not np.allclose(a[0], c[0]) and np.array_equal(a[1], c[1])  # tau_dn acts on HR, not on W
+
+
+@njit
+def _simulate_one_tau(dt, gap, reset, hr_obs, P, h, k, tau, d, p_d, tau_w):
+    """The kernel before tau_dn (hrmodel f7034e2), with its arithmetic unchanged."""
+    n = len(dt)
+    hr = np.empty(n)
+    W = np.empty(n)
+    x, w = np.nan, 0.0
+    for i in range(n):
+        if not np.isnan(hr_obs[i]):
+            x = hr_obs[i]
+            break
+    for i in range(n):
+        if reset[i]:
+            w *= np.exp(-gap[i] / tau_w)
+            if not np.isnan(hr_obs[i]):
+                x = hr_obs[i]
+        else:
+            e = np.exp(-dt[i] / tau_w)
+            w = w * e + max(0.0, P[i] - p_d) * tau_w * (1.0 - e)
+            eq = h[i] + k * P[i] + d * w
+            x += (eq - x) * (1.0 - np.exp(-dt[i] / tau))
+        hr[i] = x
+        W[i] = w
+    return hr, W
+
+
+def test_run_predictions_unchanged_bit_for_bit():
+    s, _ = mixed_session(seed=1)
+    m = RunGapModel()
+    h = np.full(len(s.t), 95.0)
+    P = s.channels["v"] * m.grade_factor(RUN_THETA, s.channels["g"])
+    old = _simulate_one_tau(s.dt, s.gap, s.reset, s.hr, P, h, *RUN_THETA[:5])[0]
+    assert np.array_equal(m.predict(RUN_THETA, h, s), old)
+
+
+def test_long_steps_match_substeps():
+    """HR_eq is constant over a step, so 20 s steps with effort alternating up and down agree with 200 substeps
+    each, the time constant picked afresh in every substep."""
+    k, tau, tau_dn, h0 = 15.0, 40.0, 80.0, 100.0
+    P = np.tile([3.0, 3.0, 0.5, 2.0, 0.5, 0.5], 10)
+    t = 20.0 * np.arange(len(P))
+    hr = np.full(len(P), np.nan)
+    hr[0] = 120.0
+    s = make_session(t, hr, {})
+    y = simulate(s.dt, s.gap, s.reset, s.hr, P, np.full(len(P), h0), k, tau, 0.0, 0.0, 600.0, tau_dn)[0]
+    ref = [120.0]
+    x = 120.0
+    for p in P[1:]:
+        eq = h0 + k * p
+        for _ in range(200):
+            x = eq + (x - eq) * np.exp(-0.1 / (tau_dn if x > eq else tau))
+        ref.append(x)
+    assert np.allclose(y, ref, rtol=0, atol=1e-9)
 
 
 def test_baseline_per_sample():
@@ -84,14 +188,20 @@ def test_ride_options_set_free_parameters():
     def free(m):
         return [p.name for p in m.params if p.free]
 
-    assert free(RidePowerModel()) == ["k", "tau", "d", "tau_w", "c_cad"]
-    assert free(RidePowerModel(None)) == ["k", "tau", "d", "tau_w"]
-    assert free(RidePowerModel("quad", threshold=True)) == ["k", "tau", "d", "p_d", "tau_w", "c_cad", "c_cad2"]
+    assert free(RidePowerModel()) == ["k", "tau", "d", "tau_w", "c_cad", "tau_dn"]
+    assert free(RidePowerModel(None)) == ["k", "tau", "d", "tau_w", "tau_dn"]
+    every = ["k", "tau", "d", "p_d", "tau_w", "c_cad", "c_cad2", "tau_dn"]
+    assert free(RidePowerModel("quad", threshold=True)) == every
+    assert free(RidePowerModel(slow_fall=False)) == ["k", "tau", "d", "tau_w", "c_cad"]
+    assert RidePowerModel().names[-1] == "tau_dn" and RidePowerModel().options["slow_fall"]
     with pytest.raises(ValueError):
         RidePowerModel("sqrt")
 
 
-@pytest.mark.parametrize("model", [RunGapModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True)])
+@pytest.mark.parametrize(
+    "model",
+    [RunGapModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False)],
+)
 def test_check_model_passes_builtins(model):
     assert check_model(model) == []
 
@@ -137,9 +247,7 @@ def test_check_model_reports_problems():
 
 def test_load_model(tmp_path):
     p = tmp_path / "my_model.py"
-    p.write_text(
-        "from hrmodel.models import RunGapModel\nclass Mine(RunGapModel):\n    version = 7\nMODEL = Mine()\n"
-    )
+    p.write_text("from hrmodel.models import RunGapModel\nclass Mine(RunGapModel):\n    version = 7\nMODEL = Mine()\n")
     m = load_model(p)
     assert m.version == 7 and m.source_path == str(p)
     assert check_model(m) == []

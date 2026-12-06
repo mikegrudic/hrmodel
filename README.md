@@ -7,7 +7,7 @@ Personal heart-rate models fit to your own activities:
 
 Both share one set of dynamics:
 
-    dHR/dt = (HR_eq - HR) / tau
+    dHR/dt = (HR_eq - HR) / tau        (tau_dn instead while HR > HR_eq, rides)
     HR_eq  = h + k * P + d * W
     dW/dt  = max(0, P - p_d) - W / tau_w
 
@@ -15,6 +15,12 @@ P is the effort. For runs it is grade-adjusted speed v * f(grade), with
 f = 1 + a x + (b uphill, c downhill) x^2 and x = grade / 100. For rides it is
 (power + c_cad * (cadence - 80)) / 100 W. h is a baseline fitted to each
 session, and W is a slow stage that makes HR creep up through a sustained effort.
+
+On rides, HR falls with its own time constant tau_dn. On 18 rides of the
+author's it came out at 84 ± 6 s against 58 ± 6 s for tau, and held-out error
+fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
+well determined. Runs keep one tau: their falls are mostly stops, and tau_dn
+gained nothing on road runs and was unstable on trail runs.
 
 Uncertainties come from refitting to sessions resampled with replacement. The
 seconds within one session are too strongly correlated to count as independent.
@@ -57,6 +63,7 @@ Runs without altitude are skipped.
 | `--no-slow` | Switches off the slow stage |
 | `--cad-form quad\|cubic\|none` | Cadence term shape (rides) |
 | `--threshold` | Fits p_d (rides) |
+| `--no-slow-fall` | One tau for falling HR as for rising, instead of fitting tau_dn (rides) |
 | `--boot N` | Number of bootstrap resamples (default 200) |
 | `--workers N` | Processes for the bootstrap |
 | `--no-cv` | Skips held-out error |
