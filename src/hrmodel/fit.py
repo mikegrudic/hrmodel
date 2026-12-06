@@ -43,6 +43,17 @@ def weighted_median(x, w):
     return (x[np.searchsorted(cw, half, "left")] + x[np.searchsorted(cw, half, "right")]) / 2
 
 
+def typical_by(h, w, groups, labels=None):
+    """{label: weighted median of the baselines (every segment) of the sessions in that group}, h and w one per
+    session and groups one label per session; nan for a label no session has. labels: the labels to report
+    (default those in groups, sorted)."""
+    groups = np.asarray(groups)
+    labels = sorted(set(groups.tolist())) if labels is None else labels
+    nseg = np.array([len(x) for x in h])
+    hs, ws, gs = np.concatenate(h), np.repeat(np.asarray(w, float), nseg), np.repeat(groups, nseg)
+    return {g: float(weighted_median(hs[gs == g], ws[gs == g])) if np.any(gs == g) else np.nan for g in labels}
+
+
 def scored(s, pred):
     """Model minus measured HR where HR was measured, after the first SCORE_AFTER_S seconds."""
     ok = np.isfinite(s.hr) & (s.t > SCORE_AFTER_S)
@@ -159,7 +170,8 @@ class _Problem:
 @dataclass
 class Ensemble:
     """Parameter draws standing for the fit's uncertainty. Downstream code maps a function over the draws and
-    takes percentiles. h_typ is the typical (median) baseline under each draw."""
+    takes percentiles. h_typ is the typical (median) baseline under each draw; h_typ_by the same over each group
+    of sessions, when the ensemble was made with groups."""
 
     theta_hat: np.ndarray  # (P,)
     draws: np.ndarray  # (K, P)
@@ -168,6 +180,8 @@ class Ensemble:
     n_sessions: int
     h_typ_hat: float = np.nan
     h_typ: np.ndarray | None = None  # (K,)
+    h_typ_by_hat: dict | None = None  # {label: float}
+    h_typ_by: dict | None = None  # {label: (K,)}
 
     def map(self, fn):
         """fn(theta) for every draw, stacked along axis 0."""
@@ -438,22 +452,23 @@ def rolling(
 _POOL = {}
 
 
-def _pool_init(model, sessions, w, kw):
+def _pool_init(model, sessions, w, kw, groups=None):
     if isinstance(model, str):
         model = load_model(model)
-    _POOL.update(model=model, sessions=sessions, w=w, kw=kw)
+    _POOL.update(model=model, sessions=sessions, w=w, kw=kw, groups=groups)
 
 
-def _replicate(model, sessions, w, idx, kw):
+def _replicate(model, sessions, w, idx, kw, groups=None):
     f = fit(model, [sessions[i] for i in idx], w[idx], **kw)
-    return f.theta, f.h_typ
+    by = None if groups is None else typical_by(f.h, f.w, groups[idx], sorted(set(groups.tolist())))
+    return f.theta, f.h_typ, by
 
 
 def _pool_replicate(idx):
-    return _replicate(_POOL["model"], _POOL["sessions"], _POOL["w"], idx, _POOL["kw"])
+    return _replicate(_POOL["model"], _POOL["sessions"], _POOL["w"], idx, _POOL["kw"], _POOL["groups"])
 
 
-def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
+def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, groups=None):
     """Refits to the fit's sessions resampled with replacement, each keeping its weight. Each replicate starts
     from the fit's values of the parameters that have multistart values, the rest at x0. Seconds within a
     session are strongly correlated, so sessions are the independent unit.
@@ -463,7 +478,9 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
     (p_d, tau_w), so duplicating keeps replicates identical to refitting the resampled list itself.
 
     sessions: the list that was passed to fit(). progress(k) is called after each replicate with the number
-    done; if it returns True the remaining replicates are skipped and the ensemble holds those done so far."""
+    done; if it returns True the remaining replicates are skipped and the ensemble holds those done so far.
+    groups: a label for each of the fit's sessions (Fit.session_ids order), for each group's typical baseline
+    (Ensemble.h_typ_by; nan in a replicate that drew none of the group)."""
     act = [sessions[i] for i in fitted.index] if fitted.index is not None else list(sessions)
     rng = np.random.default_rng(seed)
     N = len(act)
@@ -471,10 +488,11 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
     o = fitted.options
     start = {p.name: t for p, t in zip(model.params, fitted.theta) if p.starts and p.name in fitted.free}
     kw = dict(robust=o["robust"], f_scale=o["f_scale"], stride=o["stride"], fix=o["fix"], start=start, multistart=False)
+    grp = None if groups is None else np.asarray(groups)
     rows = []
     if workers > 1:
         ref = getattr(model, "source_path", model)
-        with ProcessPoolExecutor(workers, initializer=_pool_init, initargs=(ref, act, fitted.w, kw)) as ex:
+        with ProcessPoolExecutor(workers, initializer=_pool_init, initargs=(ref, act, fitted.w, kw, grp)) as ex:
             for row in ex.map(_pool_replicate, draws):
                 rows.append(row)
                 if progress is not None and progress(len(rows)):
@@ -482,9 +500,13 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
                     break
     else:
         for idx in draws:
-            rows.append(_replicate(model, act, fitted.w, idx, kw))
+            rows.append(_replicate(model, act, fitted.w, idx, kw, grp))
             if progress is not None and progress(len(rows)):
                 break
+    by_hat = by = None
+    if grp is not None:
+        by_hat = typical_by(fitted.h, fitted.w, grp)
+        by = {g: np.array([r[2][g] for r in rows]) for g in by_hat}
     return Ensemble(
         theta_hat=fitted.theta.copy(),
         draws=np.array([r[0] for r in rows]),
@@ -493,6 +515,8 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None):
         n_sessions=N,
         h_typ_hat=fitted.h_typ,
         h_typ=np.array([r[1] for r in rows]),
+        h_typ_by_hat=by_hat,
+        h_typ_by=by,
     )
 
 
@@ -509,12 +533,14 @@ def _median_drop(h, w, owner, n, m):
     return -np.bincount(owner, w * np.sign(h - m), minlength=n) / (2 * dens * W)
 
 
-def jackknife(fitted, n_draws=200, seed=0):
+def jackknife(fitted, n_draws=200, seed=0, groups=None):
     """Linearized delete-one-session jackknife from the fit's Jacobian and residuals; no refits.
 
     Each session's baseline columns are projected out, so deleting a session also re-optimizes the others'
     baselines (to first order). The jackknife covariance of (theta, h_typ) is represented by n_draws Gaussian
-    draws, clipped to the parameter bounds. Parameters held fixed or sitting on a bound get no spread."""
+    draws, clipped to the parameter bounds. Parameters held fixed or sitting on a bound get no spread. groups: a
+    label for each of the fit's sessions, for each group's typical baseline (Ensemble.h_typ_by); the other draws
+    are the same with or without."""
     prob, sol = fitted._prob, fitted._sol
     if sol is None:
         raise ValueError("jackknife needs a fit made in this process; the Jacobian is not saved")
@@ -548,32 +574,53 @@ def jackknife(fitted, n_draws=200, seed=0):
     w_seg = np.repeat(prob.w, prob.nseg)
     owner = np.repeat(np.arange(n), prob.nseg)
     drop = _median_drop(h_all, w_seg, owner, n, fitted.h_typ)
+    by_hat, sel = {}, []  # each group's typical baseline and its segments
+    if groups is not None:
+        g_seg = np.repeat(np.asarray(groups), prob.nseg)
+        by_hat = typical_by(fitted.h, prob.w, groups)
+        sel = [(g_seg == g, _median_drop(h_all[g_seg == g], w_seg[g_seg == g], owner[g_seg == g], n, m))
+               for g, m in by_hat.items()]  # fmt: skip
     U = np.zeros((n, P + 1))
+    Ug = np.zeros((n, len(sel)))
     for i, (Hi, gi, _) in enumerate(blocks):
         dth = np.linalg.lstsq(H - Hi, gi, rcond=None)[0]
         dh = np.concatenate([-(C @ dth) for _, _, C in blocks])
         U[i, [prob.free[c] for c in cols]] = dth
         U[i, P] = weighted_median(h_all + dh, w_seg) - fitted.h_typ + drop[i]
+        for j, ((s, dr), m) in enumerate(zip(sel, by_hat.values())):
+            Ug[i, j] = weighted_median((h_all + dh)[s], w_seg[s]) - m + dr[i]
     Uc = U - U.mean(0)
     Z = np.random.default_rng(seed).standard_normal((n_draws, n))
     D = np.sqrt((n - 1) / n) * Z @ Uc
+    Dg = np.sqrt((n - 1) / n) * Z @ (Ug - Ug.mean(0))
     lo = np.array([p.lo for p in prob.model.params])
     hi = np.array([p.hi for p in prob.model.params])
     draws = fitted.theta + D[:, :P]
     vary = np.zeros(P, bool)
     vary[[prob.free[c] for c in cols]] = True
     draws[:, vary] = np.clip(draws[:, vary], lo[vary], hi[vary])
-    return Ensemble(fitted.theta.copy(), draws, fitted.names, "jackknife", n, fitted.h_typ, fitted.h_typ + D[:, P])
+    ens = Ensemble(fitted.theta.copy(), draws, fitted.names, "jackknife", n, fitted.h_typ, fitted.h_typ + D[:, P])
+    if groups is not None:
+        ens.h_typ_by_hat = by_hat
+        ens.h_typ_by = {g: m + Dg[:, j] for j, (g, m) in enumerate(by_hat.items())}
+    return ens
 
 
-def grade_curve_table(model, ens, sessions, w=None, *, grades=np.arange(-30, 31), min_minutes=20.0, window_pct=2.0):
+def grade_curve_table(
+    model, ens, sessions, w=None, *, grades=np.arange(-30, 31), min_minutes=20.0, window_pct=2.0, surface=None
+):
     """The fitted grade-adjustment curve on a grade grid, for storing.
 
     Rows are the contiguous block of grades around 0 that each have at least min_minutes of moving time
     (v > 1 m/s, weighted by w) within +-window_pct. Returns grade_pct, f (best fit), f_sd (sd over draws),
-    minutes (moving minutes in the 1 % bin centered on each grade) and draws (K, rows)."""
+    minutes (moving minutes in the 1 % bin centered on each grade) and draws (K, rows). surface: the curve of a
+    model with one per surface (pass that surface's sessions)."""
     if not hasattr(model, "grade_factor"):
         raise ValueError(f"model {model.name} has no grade_factor")
+
+    def gf(theta, g):
+        return model.grade_factor(theta, g) if surface is None else model.grade_factor(theta, g, surface)
+
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     G, T = [], []
     for s, ws in zip(sessions, w):
@@ -592,10 +639,10 @@ def grade_curve_table(model, ens, sessions, w=None, *, grades=np.arange(-30, 31)
         hi += 1
     sel = slice(lo, hi + 1) if ok[i0] else slice(0, 0)
     g = grades[sel]
-    draws = ens.map(lambda th: model.grade_factor(th, g)).reshape(len(ens.draws), len(g))
+    draws = ens.map(lambda th: gf(th, g)).reshape(len(ens.draws), len(g))
     return dict(
         grade_pct=g,
-        f=np.asarray(model.grade_factor(ens.theta_hat, g), float),
+        f=np.asarray(gf(ens.theta_hat, g), float),
         f_sd=draws.std(0),
         minutes=minutes[sel],
         draws=draws,

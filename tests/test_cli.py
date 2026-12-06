@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_fit import RUN, TRUE_SLOW, synth_runs
+from test_fit import JOINT, RUN, TRUE_SLOW, synth_joint, synth_runs
 
 from hrmodel import report
 from hrmodel.cli import main, parse
@@ -55,6 +55,22 @@ def test_report_files(fitted, tmp_path):
     assert data.shape[1] == 4 + 10  # grade, f, f_sd, minutes, then one column per draw
 
 
+def test_joint_report(tmp_path):
+    sessions, _, groups = synth_joint(4, 4, seed=5)
+    f = fit(JOINT, sessions, fix=TRUE_SLOW)
+    f.ensemble = bootstrap(JOINT, sessions, f, n=10, seed=0, groups=groups)
+    q = report.quantities(JOINT, f)
+    by = f.ensemble.h_typ_by_hat
+    assert q["trail_offset"][0] == pytest.approx(by["trail"] - by["road"])
+    assert np.allclose(q["trail_offset"][1], f.ensemble.h_typ_by["trail"] - f.ensemble.h_typ_by["road"])
+    assert q["HR_10"][0] == pytest.approx(JOINT.derived(f.theta, by["road"])["HR_10"])
+    assert q["f_up5_trail"][0] == pytest.approx(JOINT.grade_factor(f.theta, 5.0, "trail"))
+    report.write_markdown(tmp_path / "j.md", JOINT, f, q, dict(title="t", facts={}))
+    md = (tmp_path / "j.md").read_text()
+    assert "| a_t |" in md and "trail grade curve, linear term" in md and "road grade curve, uphill" in md
+    assert "| trail_offset |" in md and "| HR_10_trail |" in md and "(trail curve, trail baseline)" in md
+
+
 def test_window_options_are_exclusive():
     with pytest.raises(SystemExit):
         parse(["run", "--data", "x", "--window", "30", "--exp", "10"])
@@ -78,3 +94,17 @@ def test_cli_end_to_end(kind, tmp_path):
     assert "| k |" in md and "| h_typ |" in md
     assert Path(f"{out}_draws.csv").exists() and Path(f"{out}_sessions.csv").exists()
     assert Path(f"{out}_gapcurve.dat").exists() == (kind == "run")
+
+
+@pytest.mark.local
+def test_cli_joint_on_road_runs(tmp_path):
+    """The private runs are all road: the trail curve is held and only the road curve is written."""
+    data = LOCAL / "model_fit"
+    if not data.exists():
+        pytest.skip("model_fit/ not present; see tests/tools/make_model_goldens.py")
+    out = tmp_path / "joint"
+    main(["run", "--surface", "joint", "--data", str(data), "--until", "2026-12-01", "--boot", "5", "--workers", "1",
+          "--cache", str(tmp_path / "cache"), "--out", str(out)])  # fmt: skip
+    md = Path(f"{out}.md").read_text()
+    assert "| a_t | 3 | held |" in md and "| HR_10 |" in md and "Held-out HR error by surface: road" in md
+    assert Path(f"{out}_road_gapcurve.dat").exists() and not Path(f"{out}_trail_gapcurve.dat").exists()

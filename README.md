@@ -16,6 +16,14 @@ f = 1 + a x + (b uphill, c downhill) x^2 and x = grade / 100. For rides it is
 (power + c_cad * (cadence - 80)) / 100 W. h is a baseline fitted to each
 session, and W is a slow stage that makes HR creep up through a sustained effort.
 
+A joint fit of road and trail runs (`--surface joint`) shares the dynamics and
+gives each surface its own grade curve: (a, b, c) on road and (a_t, b_t, c_t)
+on trail. Baselines stay per session, so trail's typically higher baseline is
+reported as the trail offset (median trail baseline minus median road
+baseline), not fitted. On 135 of the author's runs, with 5 fewer parameters
+than separate road and trail fits, its held-out error was 5.26 bpm RMS on trail
+(trail-only fit 5.32) and 3.24 on road (road-only fit 3.28).
+
 On rides, HR falls with its own time constant tau_dn. On 18 rides of the
 author's it came out at 84 ± 6 s against 58 ± 6 s for tau, and held-out error
 fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
@@ -34,6 +42,7 @@ seconds within one session are too strongly correlated to count as independent.
 
     hrmodel run  --data runs  --surface road            # 91 days before now, equal weights
     hrmodel run  --data runs  --surface both --exp 30   # weights exp(-age / 30 days)
+    hrmodel run  --data runs  --surface joint           # road and trail, one grade curve each
     hrmodel ride --data rides --window 120 --until 2026-12-01
     hrmodel run  --data runs  --garmin                  # download new runs in the window first
 
@@ -47,7 +56,8 @@ default key file.
 **Run selection**:
 - `--surface road` uses runs with sub-sport generic.
 - `--surface trail` uses trail and ultra runs.
-- `--surface both` uses all three.
+- `--surface both` uses all three, with one grade curve.
+- `--surface joint` uses all three, with a road curve for generic runs and a trail curve for the others.
 
 Runs without altitude are skipped.
 
@@ -88,6 +98,11 @@ Runs without altitude are skipped.
 
   The header is `# gapcurve 1` followed by a `# meta:` JSON line. vertmaxxer
   reads the first two columns, so it can be used as `~/.config/vertmaxxer/road_gap_table.dat`.
+  A joint fit writes **`PREFIX_road_gapcurve.dat`** and **`PREFIX_trail_gapcurve.dat`** instead, each over its
+  surface's runs.
+
+A joint fit's derived quantities are given per surface at that surface's typical baseline (trail's end in
+`_trail`), with `h_typ_road`, `h_typ_trail` and `trail_offset`. The summary adds the held-out error by surface.
 
 Decoded FIT files are cached in `~/.cache/hrmodel/decode` (`--cache`).
 
@@ -95,8 +110,10 @@ Decoded FIT files are cached in `~/.cache/hrmodel/decode` (`--cache`).
 
 The engine is importable on its own:
 - `hrmodel.sessions`: loading, cleaning and selecting activities.
-- `hrmodel.models`: the model contract plus `RunGapModel` and `RidePowerModel`.
-- `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles, cross-validation, rolling fits and grade-curve tables.
+- `hrmodel.models`: the model contract plus `RunGapModel`, `RunGapSurfacesModel` (joint road + trail; reads a
+  session channel `trail`, 1 on trail and 0 on road) and `RidePowerModel`.
+- `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
+  baseline too), cross-validation, rolling fits and grade-curve tables.
 
 ## Tests
 

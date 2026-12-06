@@ -15,9 +15,10 @@ from hrmodel.fit import (
     jackknife,
     kernel_weights,
     rolling,
+    typical_by,
     weighted_median,
 )
-from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel
+from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel, RunGapSurfacesModel
 from hrmodel.sessions import load_ride, load_run, make_session, split_segments
 
 LOCAL = Path(__file__).resolve().parent / "local"
@@ -353,6 +354,128 @@ def test_jackknife_and_bootstrap_spreads_agree():
     print("\njackknife sd / bootstrap sd:", {k: round(float(v), 3) for k, v in ratios.items()})
     for k in ("f_up5", "f_dn5", "f_up10", "f_dn10"):
         assert 0.7 <= ratios[k] <= 1.3, k
+
+
+# --- the joint road + trail model ---------------------------------------------------------------------------
+
+JOINT = RunGapSurfacesModel()
+TRUE_J = np.r_[TRUE, 2.0, 9.0, 8.0]  # a flatter trail curve
+
+
+def synth_joint(n_road, n_trail, seed, offset=5.0):
+    """synth_runs re-simulated under TRUE_J, the last n_trail on trail with baselines offset higher. Returns
+    (sessions, true baselines, surface of each)."""
+    ss, hs = synth_runs(n_road + n_trail, seed)
+    rng = np.random.default_rng(seed + 100)
+    groups = ["road"] * n_road + ["trail"] * n_trail
+    for s, g, i in zip(ss, groups, range(len(ss))):
+        s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
+        hs[i] += offset if g == "trail" else 0.0
+        gone = np.isnan(s.hr)
+        s.hr = JOINT.predict(TRUE_J, np.full(len(s.t), hs[i]), s) + 0.5 * rng.standard_normal(len(s.t))
+        s.hr[gone] = np.nan
+    return ss, hs, groups
+
+
+@pytest.fixture(scope="module")
+def joint():
+    ss, hs, groups = synth_joint(5, 5, 0)
+    return ss, hs, groups, fit(JOINT, ss)
+
+
+def test_joint_parameter_recovery(joint):
+    _, hs, groups, f = joint
+    assert f.model_name == "run_gap_surfaces" and f.free == JOINT.names
+    assert np.allclose(f.theta, TRUE_J, rtol=0.08)
+    assert np.allclose(np.concatenate(f.h), hs, atol=0.3)
+    g = np.array(groups)
+    by = typical_by(f.h, f.w, groups)
+    assert by["road"] == pytest.approx(np.median(hs[g == "road"]), abs=0.3)
+    assert by["trail"] == pytest.approx(np.median(hs[g == "trail"]), abs=0.3)
+    # the two curves differ where the data are: the trail one is flatter uphill
+    assert JOINT.grade_factor(f.theta, 8.0, "trail") < JOINT.grade_factor(f.theta, 8.0, "road") - 0.05
+
+
+def test_joint_fit_on_one_surface_is_run_gap(joint):
+    """Road sessions only: the trail curve is held where it starts, and the rest is the run_gap fit."""
+    ss, _, groups, _ = joint
+    road = [s for s, g in zip(ss, groups) if g == "road"]
+    held = JOINT.absent(road)
+    f = fit(JOINT, road, fix=held)
+    g = fit(RUN, road)
+    assert set(f.free) == set(RUN.names) and f.theta[8:].tolist() == [3.0, 12.0, 12.0]
+    assert np.allclose(f.theta[:8], g.theta, rtol=1e-4)
+    assert np.allclose(np.concatenate(f.h), np.concatenate(g.h), atol=1e-3)
+    ens = jackknife(f)
+    assert np.all(ens.draws[:, 8:] == f.theta[8:]) and np.all(ens.draws[:, :8].std(0) > 0)
+
+
+def test_jackknife_groups(joint):
+    _, _, groups, f = joint
+    plain = jackknife(f, n_draws=400, seed=3)
+    ens = jackknife(f, n_draws=400, seed=3, groups=groups)
+    assert np.array_equal(ens.draws, plain.draws) and np.array_equal(ens.h_typ, plain.h_typ)
+    assert plain.h_typ_by is None and ens.h_typ_by_hat == typical_by(f.h, f.w, groups)
+    one = jackknife(f, n_draws=400, seed=3, groups=["all"] * len(groups))
+    assert np.allclose(one.h_typ_by["all"], plain.h_typ, rtol=0, atol=1e-9)
+
+
+def test_jackknife_groups_match_delete_one_refits():
+    """Road run faster than trail, so a change in k moves the two surfaces' baselines differently, and baselines
+    barely scatter: each surface's typical baseline then has a spread of its own, which exact delete-one-session
+    refits measure."""
+    ss, _, groups = synth_joint(6, 6, 0)
+    rng = np.random.default_rng(0)
+    for s, g in zip(ss, groups):
+        s.channels["v"] = s.channels["v"] * (1.3 if g == "road" else 0.6)
+        gone = np.isnan(s.hr)
+        e, x = np.zeros(len(s.t)), rng.standard_normal(len(s.t))
+        for k in range(1, len(s.t)):
+            e[k] = 0.97 * e[k - 1] + np.sqrt(1 - 0.97**2) * x[k]
+        h = 100.0 + 0.3 * rng.standard_normal() + (5.0 if g == "trail" else 0.0)
+        s.hr = JOINT.predict(TRUE_J, np.full(len(s.t), h), s) + 3.0 * e
+        s.hr[gone] = np.nan
+    f = fit(JOINT, ss, fix=TRUE_SLOW)
+    ens = jackknife(f, n_draws=4000, groups=groups)
+    n = len(ss)
+    exact = {"road": [], "trail": []}
+    for i in range(n):
+        keep = [j for j in range(n) if j != i]
+        fi = fit(JOINT, [ss[j] for j in keep], fix=TRUE_SLOW, start=dict(zip(JOINT.names, f.theta)), multistart=False)
+        for g, v in typical_by(fi.h, fi.w, [groups[j] for j in keep]).items():
+            exact[g].append(v)
+    for g, x in exact.items():
+        sd = np.sqrt((n - 1) / n * np.sum((np.array(x) - np.mean(x)) ** 2))
+        assert ens.h_typ_by[g].std() == pytest.approx(sd, rel=0.15), g
+
+
+def test_bootstrap_groups(joint):
+    ss, _, groups, f = joint
+    plain = bootstrap(JOINT, ss, f, n=3, seed=1)
+    a = bootstrap(JOINT, ss, f, n=3, seed=1, groups=groups)
+    b = bootstrap(JOINT, ss, f, n=3, seed=1, groups=groups, workers=2)
+    assert np.array_equal(a.draws, plain.draws) and plain.h_typ_by is None
+    assert a.h_typ_by_hat == typical_by(f.h, f.w, groups)
+    for g in ("road", "trail"):
+        assert np.array_equal(a.h_typ_by[g], b.h_typ_by[g]) and a.h_typ_by[g].shape == (3,)
+    # each replicate's value is the median of its own refit's baselines on that surface
+    rng = np.random.default_rng(1)
+    idx = rng.choice(len(ss), len(ss))
+    start = {p.name: t for p, t in zip(JOINT.params, f.theta) if p.starts}
+    r = fit(JOINT, [ss[i] for i in idx], start=start, multistart=False)
+    assert a.h_typ_by["trail"][0] == typical_by(r.h, r.w, np.array(groups)[idx], ["road", "trail"])["trail"]
+
+
+def test_grade_curve_table_per_surface(joint):
+    ss, _, groups, f = joint
+    ens = jackknife(f, n_draws=50)
+    trail = [s for s, g in zip(ss, groups) if g == "trail"]
+    tab = grade_curve_table(JOINT, ens, trail, min_minutes=5.0, surface="trail")
+    g = tab["grade_pct"]
+    assert len(g) > 5 and np.allclose(tab["f"], JOINT.grade_factor(f.theta, g, "trail"))
+    assert np.allclose(tab["draws"], [JOINT.grade_factor(th, g, "trail") for th in ens.draws])
+    road = grade_curve_table(JOINT, ens, ss, min_minutes=5.0)
+    assert np.allclose(road["f"], JOINT.grade_factor(f.theta, road["grade_pct"]))
 
 
 # --- against the legacy scripts (private data) --------------------------------------------------------------

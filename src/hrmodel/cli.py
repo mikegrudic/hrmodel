@@ -1,12 +1,13 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
-    hrmodel run  --data runs  [--surface road|trail|both] [--window 91 | --exp 30] [--until 2026-12-01]
+    hrmodel run  --data runs  [--surface road|trail|both|joint] [--window 91 | --exp 30] [--until 2026-12-01]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
                  [--no-slow-fall]
 
 Add --garmin to download new activities into --data first. Writes <out>.md (parameter table), <out>_draws.csv
 (one row per bootstrap draw), <out>_sessions.csv (weight and baseline per session) and, for runs,
-<out>_gapcurve.dat (the personal grade curve; vertmaxxer and the pacing planner read it).
+<out>_gapcurve.dat (the personal grade curve; vertmaxxer and the pacing planner read it; a joint fit writes
+<out>_road_gapcurve.dat and <out>_trail_gapcurve.dat).
 """
 
 import argparse
@@ -20,10 +21,10 @@ import numpy as np
 
 from . import report
 from .fit import EXP_CUT, bootstrap, cross_validate, fit, grade_curve_table, kernel_weights, scored
-from .models import RidePowerModel, RunGapModel
+from .models import RidePowerModel, RunGapModel, RunGapSurfacesModel
 from .sessions import GRADE_HALF_M, ROAD, RUN_ALL, SPEED_HALF_S, SPEEDS, load_ride, load_run, select, summarize
 
-SURFACES = {"road": ROAD, "trail": tuple(s for s in RUN_ALL if s not in ROAD), "both": RUN_ALL}
+SURFACES = {"road": ROAD, "trail": tuple(s for s in RUN_ALL if s not in ROAD), "both": RUN_ALL, "joint": RUN_ALL}
 DEFAULT_WINDOW = {"run": 91.0, "ride": 120.0}
 MIN_SESSIONS = 5
 CACHE = Path("~/.cache/hrmodel/decode").expanduser()  # keyed by file name, size and mtime
@@ -56,7 +57,8 @@ def parse(argv=None):
         p.add_argument("--cache", default=str(CACHE), help=f"decoded-FIT cache (default {CACHE})")
         p.add_argument("--out", help="output prefix (default hrmodel_<kind>[_<surface>]_<until date>)")
         if kind == "run":
-            p.add_argument("--surface", choices=SURFACES, default="road", help="road, trail (trail and ultra) or both")
+            p.add_argument("--surface", choices=SURFACES, default="road",
+                           help="road, trail (trail and ultra), both (one grade curve) or joint (one curve per surface)")
             p.add_argument("--grade-half-m", type=float, default=GRADE_HALF_M, metavar="M",
                            help=f"grade is the altitude slope over +-M meters (default {GRADE_HALF_M:g})")
             p.add_argument("--speed", choices=SPEEDS, default="distance",
@@ -111,10 +113,20 @@ def main(argv=None):
     if len(sessions) < MIN_SESSIONS:
         sys.exit(f"only {len(sessions)} usable {args.kind}s in the window; need at least {MIN_SESSIONS}")
 
-    model = RunGapModel() if args.kind == "run" else RidePowerModel(
-        cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
-        slow_fall=not args.no_slow_fall)
-    fix = {"d": 0.0, "p_d": model.params[3].x0, "tau_w": model.params[4].x0} if args.no_slow else None
+    joint = args.kind == "run" and args.surface == "joint"
+    groups = None
+    if joint:
+        groups = ["road" if s.sub_sport in ROAD else "trail" for s in sessions]
+        for s, g in zip(sessions, groups):
+            s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
+        model = RunGapSurfacesModel()
+    elif args.kind == "run":
+        model = RunGapModel()
+    else:
+        model = RidePowerModel(cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
+                               slow_fall=not args.no_slow_fall)  # fmt: skip
+    fix = {"d": 0.0, "p_d": model.params[3].x0, "tau_w": model.params[4].x0} if args.no_slow else {}
+    fix = {**fix, **(model.absent(sessions) if joint else {})} or None
     loss = dict(robust=args.robust)
     surface = f"_{args.surface}" if args.kind == "run" else ""
     out = args.out or f"hrmodel_{args.kind}{surface}_{until:%Y-%m-%d}"
@@ -124,13 +136,16 @@ def main(argv=None):
 
     f = fit(model, sessions, w, fix=fix, **loss)
     print(f"bootstrap: {args.boot} resamples on {args.workers} worker(s)", flush=True)
-    f.ensemble = bootstrap(model, sessions, f, n=args.boot, seed=args.seed, workers=args.workers)
-    cv = None
+    f.ensemble = bootstrap(model, sessions, f, n=args.boot, seed=args.seed, workers=args.workers, groups=groups)
+    cv = cv_by = None
     if not args.no_cv:
         print("cross-validation", flush=True)
         _, preds = cross_validate(model, sessions, w, fix=fix, **loss)
         err2 = np.array([np.mean(scored(s, p) ** 2) for s, p in zip(sessions, preds)])
         cv = float(np.sqrt(np.sum(w * err2) / np.sum(w)))
+        if joint:
+            on = {g: np.array(groups) == g for g in sorted(set(groups))}
+            cv_by = ", ".join(f"{g} {np.sqrt(np.sum((w * err2)[m]) / np.sum(w[m])):.2f}" for g, m in on.items())
 
     q = report.quantities(model, f)
     window = f"exponential, tau = {bw:g} days" if kernel == "exp" else f"equal weights over {bw:g} days"
@@ -144,6 +159,7 @@ def main(argv=None):
             **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on",
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",
+            **({"Held-out HR error by surface": f"{cv_by} bpm RMS"} if cv_by else {}),
         },
     )
     report.write_markdown(f"{out}.md", model, f, q, header, cv)
@@ -151,12 +167,19 @@ def main(argv=None):
     report.write_sessions(f"{out}_sessions.csv", f)
     files = [f"{out}.md", f"{out}_draws.csv", f"{out}_sessions.csv"]
     if args.kind == "run":
-        table = grade_curve_table(model, f.ensemble, sessions, w)
-        meta = dict(name=Path(out).name, source=f"hrmodel {version('hrmodel')}", surface=args.surface,
-                    until=until.isoformat(), weighting=window, grade_half_m=args.grade_half_m, speed=args.speed,
-                    n_sessions=len(sessions), ess=round(f.ess, 2), a=f.theta[5], b=f.theta[6], c=f.theta[7])
-        report.write_gapcurve(f"{out}_gapcurve.dat", table, meta)
-        files.append(f"{out}_gapcurve.dat")
+        for surface in ("road", "trail") if joint else (None,):
+            on = [g == surface for g in groups] if joint else [True] * len(sessions)
+            if not any(on):
+                continue
+            ss, ws = [s for s, k in zip(sessions, on) if k], w[np.array(on)]
+            table = grade_curve_table(model, f.ensemble, ss, ws, surface=surface)
+            j = model.CURVE[surface] if joint else 5
+            meta = dict(name=Path(out).name, source=f"hrmodel {version('hrmodel')}", surface=surface or args.surface,
+                        until=until.isoformat(), weighting=window, grade_half_m=args.grade_half_m, speed=args.speed,
+                        n_sessions=len(ss), ess=round(f.ess, 2), a=f.theta[j], b=f.theta[j + 1], c=f.theta[j + 2])
+            path = f"{out}_{surface}_gapcurve.dat" if joint else f"{out}_gapcurve.dat"
+            report.write_gapcurve(path, table, meta)
+            files.append(path)
     print(Path(f"{out}.md").read_text())
     print("wrote " + ", ".join(files))
 

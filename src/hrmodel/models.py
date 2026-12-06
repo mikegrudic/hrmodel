@@ -7,7 +7,8 @@ Both built-ins share one dynamics:
 
 with h a per-session (or per-segment) baseline and P the effort: grade-adjusted speed for runs, power plus a
 cadence term for rides. W is a slow stage that makes HR creep up through a sustained effort and linger after it.
-Falling HR has its own time constant tau_dn in the ride model; in the run model tau_dn = tau.
+Falling HR has its own time constant tau_dn in the ride model; in the run model tau_dn = tau. The joint road +
+trail run model gives each surface its own grade curve.
 """
 
 import importlib.util
@@ -142,16 +143,65 @@ class RunGapModel(HRModel):
     def derived(self, theta, h_typ):
         """Steady-state HR at 10:00 and 8:00/mi GAP, their difference, the fraction of it on the fast timescale,
         and f at +-5 and +-10 %."""
+        return _gap_derived(theta, h_typ, lambda g: self.grade_factor(theta, g))
+
+
+def _gap_derived(theta, h_typ, grade_factor):
+    k, tau, d, p_d, tau_w = theta[:5]
+
+    def ss(P):
+        return h_typ + k * P + d * tau_w * max(0.0, P - p_d)
+
+    rise = ss(PACE_8) - ss(PACE_10)
+    f = {f"f_{'up' if g > 0 else 'dn'}{abs(g)}": float(grade_factor(float(g))) for g in (5, -5, 10, -10)}
+    return dict(HR_10=ss(PACE_10), HR_8=ss(PACE_8), rise=rise, fast=k * (PACE_8 - PACE_10) / rise, **f)
+
+
+class RunGapSurfacesModel(HRModel):
+    """Road and trail runs in one fit: run_gap's dynamics and parameters, its grade curve (a, b, c) on road and a
+    second one (a_t, b_t, c_t) on trail. The session channel "trail" is 1 on trail and 0 on road. Baselines stay
+    per session, so trail's higher baselines are reported (surface_derived), not fitted."""
+
+    name = "run_gap_surfaces"
+    version = 1
+    channels = ("v", "g", "trail")
+    CURVE = {"road": 5, "trail": 8}  # index of each surface's a in theta
+
+    def __init__(self):
+        self.options = {}
+        self.params = RunGapModel().params + (
+            Param("a_t", 3.0, -50.0, 50.0),
+            Param("b_t", 12.0, -200.0, 200.0),
+            Param("c_t", 12.0, -200.0, 200.0),
+        )
+
+    def grade_factor(self, theta, grade_pct, surface="road"):
+        if surface not in self.CURVE:
+            raise ValueError(f"surface must be one of {tuple(self.CURVE)}, not {surface!r}")
+        j = self.CURVE[surface]
+        return quad_f(theta[j], theta[j + 1], theta[j + 2], grade_pct)
+
+    def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
+        g = s.channels["g"]
+        f = np.where(s.channels["trail"] > 0.5, self.grade_factor(theta, g, "trail"), self.grade_factor(theta, g))
+        return simulate(s.dt, s.gap, s.reset, s.hr, s.channels["v"] * f, h, k, tau, d, p_d, tau_w)[0]
 
-        def ss(P):
-            return h_typ + k * P + d * tau_w * max(0.0, P - p_d)
+    def absent(self, sessions):
+        """{name: x0} of the curve of each surface none of the sessions is on: no data determine it, so a fit
+        should hold it (fit's fix)."""
+        on = {"trail" if s.channels["trail"][0] > 0.5 else "road" for s in sessions}
+        return {p.name: p.x0 for surface, j in self.CURVE.items() if surface not in on for p in self.params[j : j + 3]}
 
-        rise = ss(PACE_8) - ss(PACE_10)
-        f = {
-            f"f_{'up' if g > 0 else 'dn'}{abs(g)}": float(self.grade_factor(theta, float(g))) for g in (5, -5, 10, -10)
-        }
-        return dict(HR_10=ss(PACE_10), HR_8=ss(PACE_8), rise=rise, fast=k * (PACE_8 - PACE_10) / rise, **f)
+    def derived(self, theta, h_typ, surface="road"):
+        """run_gap's derived quantities with this surface's grade curve, at baseline h_typ."""
+        return _gap_derived(theta, h_typ, lambda g: self.grade_factor(theta, g, surface))
+
+    def surface_derived(self, theta, h_road, h_trail):
+        """derived on each surface at its own typical baseline (trail's keys end in _trail), and the trail offset
+        h_trail - h_road."""
+        trail = {f"{k}_trail": v for k, v in self.derived(theta, h_trail, "trail").items()}
+        return {**self.derived(theta, h_road), **trail, "trail_offset": h_trail - h_road}
 
 
 CAD_REF = 80.0  # rpm, about the median pedaling cadence

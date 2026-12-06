@@ -7,6 +7,7 @@ from hrmodel.models import (
     Param,
     RidePowerModel,
     RunGapModel,
+    RunGapSurfacesModel,
     cadence_watts,
     check_model,
     load_model,
@@ -17,6 +18,7 @@ from hrmodel.sessions import make_session
 
 RUN_THETA = np.array([12.0, 45.0, 0.02, 2.3, 700.0, 4.0, 15.0, 14.0])
 RIDE_THETA = np.array([15.0, 40.0, 0.02, 0.0, 600.0, 0.3, 0.0, 80.0])
+JOINT_THETA = np.r_[RUN_THETA, 2.5, 10.0, 8.0]
 
 
 def planned(channels, n=1200, hr0=110.0):
@@ -132,6 +134,40 @@ def test_run_predictions_unchanged_bit_for_bit():
     assert np.array_equal(m.predict(RUN_THETA, h, s), old)
 
 
+def test_joint_model_runs_each_surface_on_its_curve():
+    """trail 0 is run_gap with (a, b, c), trail 1 run_gap with (a_t, b_t, c_t), bit for bit; a session can mix."""
+    s, _ = mixed_session(seed=1)
+    j, m = RunGapSurfacesModel(), RunGapModel()
+    h = np.full(len(s.t), 95.0)
+    road = m.predict(RUN_THETA, h, s)
+    trail = m.predict(np.r_[RUN_THETA[:5], JOINT_THETA[8:]], h, s)
+    for flag, want in ((0.0, road), (1.0, trail)):
+        s.channels["trail"] = np.full(len(s.t), flag)
+        assert np.array_equal(j.predict(JOINT_THETA, h, s), want)
+    assert np.array_equal(j.grade_factor(JOINT_THETA, s.channels["g"]), m.grade_factor(RUN_THETA, s.channels["g"]))
+    with pytest.raises(ValueError, match="surface"):
+        j.grade_factor(JOINT_THETA, 5.0, "gravel")
+
+
+def test_joint_derived_per_surface():
+    j, m = RunGapSurfacesModel(), RunGapModel()
+    trail_theta = np.r_[RUN_THETA[:5], JOINT_THETA[8:]]
+    assert j.derived(JOINT_THETA, 100.0) == m.derived(RUN_THETA, 100.0)
+    assert j.derived(JOINT_THETA, 104.0, "trail") == m.derived(trail_theta, 104.0)
+    d = j.surface_derived(JOINT_THETA, 100.0, 104.5)
+    assert d["trail_offset"] == 4.5
+    assert d["HR_10_trail"] - d["HR_10"] == pytest.approx(4.5)  # same dynamics, so the offset carries over
+    assert d["f_up10_trail"] == j.grade_factor(JOINT_THETA, 10.0, "trail") != d["f_up10"]
+
+
+def test_joint_model_holds_the_curve_of_an_absent_surface():
+    j = RunGapSurfacesModel()
+    s = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.zeros(10)}, n=10)
+    assert j.absent([s]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0}
+    t = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.ones(10)}, n=10)
+    assert j.absent([t]) == {"a": 3.0, "b": 12.0, "c": 12.0} and j.absent([s, t]) == {}
+
+
 def test_long_steps_match_substeps():
     """HR_eq is constant over a step, so 20 s steps with effort alternating up and down agree with 200 substeps
     each, the time constant picked afresh in every substep."""
@@ -200,7 +236,8 @@ def test_ride_options_set_free_parameters():
 
 @pytest.mark.parametrize(
     "model",
-    [RunGapModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False)],
+    [RunGapModel(), RunGapSurfacesModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True),
+     RidePowerModel(slow_fall=False)],
 )
 def test_check_model_passes_builtins(model):
     assert check_model(model) == []

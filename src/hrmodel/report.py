@@ -41,14 +41,32 @@ DERIVED = {
     "f_dn5": "grade factor at -5 %",
     "f_up10": "grade factor at +10 %",
     "f_dn10": "grade factor at -10 %",
+    "h_typ_road": "bpm; typical baseline of the road sessions",
+    "h_typ_trail": "bpm; typical baseline of the trail sessions",
+    "trail_offset": "bpm; h_typ_trail - h_typ_road",
     "HR_150": f"bpm; steady-state HR at 150 W, {CAD_REF:.0f} rpm",
     "HR_200": f"bpm; steady-state HR at 200 W, {CAD_REF:.0f} rpm",
     "HR_250": f"bpm; steady-state HR at 250 W, {CAD_REF:.0f} rpm",
 }
+MEANING["run_gap_surfaces"] = {
+    **MEANING["run_gap"],
+    **{k: MEANING["run_gap"][k].replace("grade curve", "road grade curve") for k in ("a", "b", "c")},
+    **{f"{k}_t": MEANING["run_gap"][k].replace("grade curve", "trail grade curve") for k in ("a", "b", "c")},
+}
+
+
+def meaning(name):
+    """A derived quantity's meaning; a joint fit's trail quantities are the road ones on the trail curve and
+    baseline."""
+    if name.endswith("_trail") and name not in DERIVED:
+        return DERIVED.get(name[: -len("_trail")], "") + " (trail curve, trail baseline)"
+    return DERIVED.get(name, "")
 
 
 def quantities(model, fit):
-    """Name -> (estimate, draws) for every parameter and derived quantity; draws is None for held parameters."""
+    """Name -> (estimate, draws) for every parameter and derived quantity; draws is None for held parameters.
+    A joint road + trail fit whose ensemble has both surfaces' typical baselines reports the derived quantities
+    per surface (model.surface_derived) instead of at the overall typical baseline."""
     ens = fit.ensemble
     out = {}
     for j, name in enumerate(fit.names):
@@ -59,6 +77,15 @@ def quantities(model, fit):
         ens.draws[:, i["d"]] * ens.draws[:, i["tau_w"]],
     )
     out["h_typ"] = (fit.h_typ, ens.h_typ)
+    by = ens.h_typ_by or {}
+    if hasattr(model, "surface_derived") and {"road", "trail"} <= set(by):
+        hat = ens.h_typ_by_hat
+        out["h_typ_road"] = (hat["road"], by["road"])
+        out["h_typ_trail"] = (hat["trail"], by["trail"])
+        rows = [model.surface_derived(th, r, t) for th, r, t in zip(ens.draws, by["road"], by["trail"])]
+        for k, v in model.surface_derived(fit.theta, hat["road"], hat["trail"]).items():
+            out[k] = (float(v), np.array([r[k] for r in rows]))
+        return out
     der = ens.derived(model)
     for k, v in fit.derived.items():
         out[k] = (float(v), der[k])
@@ -81,15 +108,15 @@ def write_markdown(path, model, fit, q, header, cv_rmse=None):
         for n in names:
             est, draws = q[n]
             if draws is None:
-                rows.append(f"| {n} | {_g(est)} | held | | {meanings.get(n, '')} |")
+                rows.append(f"| {n} | {_g(est)} | held | | {meanings(n)} |")
             else:
                 lo, hi = np.percentile(draws, [16, 84])
-                rows.append(f"| {n} | {_g(est)} | {_g(np.std(draws))} | {_g(lo)} to {_g(hi)} | {meanings.get(n, '')} |")
+                rows.append(f"| {n} | {_g(est)} | {_g(np.std(draws))} | {_g(lo)} to {_g(hi)} | {meanings(n)} |")
         return rows
 
-    lines += ["## Parameters", ""] + table(fit.names, MEANING.get(model.name, {})) + [""]
+    lines += ["## Parameters", ""] + table(fit.names, lambda n: MEANING.get(model.name, {}).get(n, "")) + [""]
     lines += ["## Derived quantities (less correlated)", ""]
-    lines += table(["slow_gain", "h_typ", *fit.derived], DERIVED) + [""]
+    lines += table([n for n in q if n not in fit.names], meaning) + [""]
     Path(path).write_text("\n".join(lines))
 
 
