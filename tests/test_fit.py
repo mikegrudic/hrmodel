@@ -270,6 +270,28 @@ def test_grade_curve_table(data, base):
     assert len(none["grade_pct"]) == 0
 
 
+def test_grade_curve_table_counts_slow_hiking_above_min_speed(base):
+    """Steep grades hiked at 0.7 m/s: the default min_speed (1 m/s) leaves them out of the support and the
+    minutes; a lower one counts them, both in the support test and in the minutes column."""
+    ens = jackknife(base, n_draws=20)
+    t = np.arange(0.0, 4 * 3600.0, 2.0)
+    g = 40 * (2 * np.abs((t / 1800) % 2 - 1) - 1)  # sweeps -40..40 % evenly, an hour a cycle
+    v = np.where(np.abs(g) > 12, 0.7, 3.0)
+    ss = [make_session(t, np.full(len(t), np.nan), {"v": v, "g": g}, id=f"h{k}") for k in range(3)]
+    grid = np.arange(-60, 61)
+    fast = grade_curve_table(RUN, ens, ss, grades=grid)
+    slow = grade_curve_table(RUN, ens, ss, grades=grid, min_speed=0.2)
+    assert -12 <= fast["grade_pct"][0] and fast["grade_pct"][-1] <= 12
+    assert slow["grade_pct"][0] == -39 and slow["grade_pct"][-1] == 39  # 20 min within +-2 % of each grade
+    assert np.allclose(slow["f"], RUN.grade_factor(base.theta, slow["grade_pct"]))
+    # minutes holds the same moving time per 1 % bin
+    k = np.floor(g + 0.5)
+    for tab, moving in ((fast, v > 1.0), (slow, v > 0.2)):
+        expect = [3 * np.sum(np.where(moving & (k == x), 2.0, 0.0)) / 60 for x in tab["grade_pct"]]
+        assert np.allclose(tab["minutes"], expect)
+    assert np.all(slow["minutes"] > 0)
+
+
 def test_save_load_roundtrip(tmp_path, base):
     base.ensemble = jackknife(base, n_draws=40)
     try:

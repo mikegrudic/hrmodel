@@ -607,14 +607,24 @@ def jackknife(fitted, n_draws=200, seed=0, groups=None):
 
 
 def grade_curve_table(
-    model, ens, sessions, w=None, *, grades=np.arange(-30, 31), min_minutes=20.0, window_pct=2.0, surface=None
+    model,
+    ens,
+    sessions,
+    w=None,
+    *,
+    grades=np.arange(-30, 31),
+    min_minutes=20.0,
+    window_pct=2.0,
+    surface=None,
+    min_speed=1.0,
 ):
     """The fitted grade-adjustment curve on a grade grid, for storing.
 
     Rows are the contiguous block of grades around 0 that each have at least min_minutes of moving time
-    (v > 1 m/s, weighted by w) within +-window_pct. Returns grade_pct, f (best fit), f_sd (sd over draws),
-    minutes (moving minutes in the 1 % bin centered on each grade) and draws (K, rows). surface: the curve of a
-    model with one per surface (pass that surface's sessions)."""
+    (v > min_speed m/s, weighted by w) within +-window_pct. Returns grade_pct, f (best fit), f_sd (sd over draws),
+    minutes (the same moving time, in the 1 % bin centered on each grade) and draws (K, rows). The support test
+    pools +-window_pct so that a sparse 1 % bin inside well-covered grades does not cut the block; minutes is
+    per bin, for display. surface: the curve of a model with one per surface (pass that surface's sessions)."""
     if not hasattr(model, "grade_factor"):
         raise ValueError(f"model {model.name} has no grade_factor")
 
@@ -624,7 +634,7 @@ def grade_curve_table(
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     G, T = [], []
     for s, ws in zip(sessions, w):
-        moving = s.channels["v"] > 1.0
+        moving = s.channels["v"] > min_speed
         G.append(s.channels["g"][moving])
         T.append(np.where(s.dt > 0, s.dt, 0.0)[moving] * ws)
     G, T = np.concatenate(G), np.concatenate(T)
