@@ -92,6 +92,14 @@ def _tau_of_hr(tau0, beta_tau, x):
 
 
 @njit(cache=True)
+def _relax(dt, tc):
+    """The share of the way to equilibrium a step of length dt covers at time constant tc, 1 - exp(-dt / tc),
+    and its derivative in tc. Both kernels call it."""
+    E = np.exp(-dt / tc)
+    return 1.0 - E, -E * dt / (tc * tc)
+
+
+@njit(cache=True)
 def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
     # HR_eq is constant over a step, so HR cannot cross it within one: the side it starts on picks the time
     # constant exactly. A time constant that depends on HR is frozen at the start of the step.
@@ -118,15 +126,14 @@ def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_
             eq = h[i] + k * P[i] + d * w
             down = eq < x
             if beta_tau != 0.0:
-                tc = _tau_of_hr(tau_dn if down else tau, beta_tau, x)[0]
-                a = 1.0 - np.exp(-dt[i] / tc)
+                a = _relax(dt[i], _tau_of_hr(tau_dn if down else tau, beta_tau, x)[0])[0]
             elif down:
                 if dt[i] != dt_dn:
-                    dt_dn, a_dn = dt[i], 1.0 - np.exp(-dt[i] / tau_dn)
+                    dt_dn, a_dn = dt[i], _relax(dt[i], tau_dn)[0]
                 a = a_dn
             else:
                 if dt[i] != dt_up:
-                    dt_up, a_up = dt[i], 1.0 - np.exp(-dt[i] / tau)
+                    dt_up, a_up = dt[i], _relax(dt[i], tau)[0]
                 a = a_up
             x += (eq - x) * a
         hr[i] = x
@@ -157,7 +164,7 @@ def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, 
             x = hr_obs[i]
             break
     dt_w = dt_up = dt_dn = np.nan
-    e = E_up = E_dn = 0.0
+    e = A_up = A_dn = dA_up = dA_dn = 0.0
     for i in range(n):
         if reset[i]:
             eg = np.exp(-gap[i] / tau_w)
@@ -182,18 +189,19 @@ def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, 
             tc0 = tau_dn if down else tau
             tc, d_tc0, d_x, d_beta = _tau_of_hr(tc0, beta_tau, x)  # tc is tc0 at beta_tau = 0
             if beta_tau != 0.0:
-                E = np.exp(-dt[i] / tc)
+                A, dA = _relax(dt[i], tc)
             elif down:
                 if dt[i] != dt_dn:
-                    dt_dn, E_dn = dt[i], np.exp(-dt[i] / tc)
-                E = E_dn
+                    dt_dn = dt[i]
+                    A_dn, dA_dn = _relax(dt[i], tc)
+                A, dA = A_dn, dA_dn
             else:
                 if dt[i] != dt_up:
-                    dt_up, E_up = dt[i], np.exp(-dt[i] / tc)
-                E = E_up
-            A = 1.0 - E
-            c = E * dt[i] / (tc * tc) * (eq - x)  # (eq - x) dA/dtc
-            keep = E - c * d_x  # dx_new/dx through the step's decay and its tau(HR)
+                    dt_up = dt[i]
+                    A_up, dA_up = _relax(dt[i], tc)
+                A, dA = A_up, dA_up
+            g = (eq - x) * dA  # d(x_new)/dtc
+            keep = 1.0 - A + g * d_x  # dx_new/dx through the step's decay and its tau(HR)
             # dynamics parameters
             Sw[J_TW] = Sw[J_TW] * e + dw_tw
             Sw[J_PD] = Sw[J_PD] * e - gain
@@ -207,8 +215,8 @@ def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, 
                 elif j == J_D:
                     seq += w
                 Sx[j] = Sx[j] * keep + seq * A
-            Sx[J_TAU_DN if down else J_TAU] -= c * d_tc0
-            Sx[J_BETA] -= c * d_beta
+            Sx[J_TAU_DN if down else J_TAU] += g * d_tc0
+            Sx[J_BETA] += g * d_beta
             # effort parameters
             for j in range(m):
                 q = N_CORE + j
