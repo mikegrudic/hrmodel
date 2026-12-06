@@ -1,7 +1,7 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
     hrmodel run  --data runs  [--surface road|trail|both|joint [--trail-scale]] [--window 91 | --exp 30]
-                 [--until 2026-12-01] [--tau-hr]
+                 [--until 2026-12-01] [--tau-hr] [--grade-form quad|quad_linear]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
                  [--no-slow-fall | --tau-hr]
 
@@ -22,7 +22,7 @@ import numpy as np
 
 from . import report
 from .fit import EXP_CUT, bootstrap, cross_validate, fit, grade_curve_table, kernel_weights, scored
-from .models import RidePowerModel, RunGapModel, RunGapSurfacesModel
+from .models import GRADE_FORMS, RidePowerModel, RunGapModel, RunGapSurfacesModel
 from .sessions import GRADE_HALF_M, ROAD, RUN_ALL, SPEED_HALF_S, SPEEDS, load_ride, load_run, select, summarize
 
 SURFACES = {"road": ROAD, "trail": tuple(s for s in RUN_ALL if s not in ROAD), "both": RUN_ALL, "joint": RUN_ALL}
@@ -69,6 +69,9 @@ def parse(argv=None):
                            help=f"distance (default): distance over +-{SPEED_HALF_S:g} s; watch: the recorded speed, which lags grade")
             p.add_argument("--trail-scale", action="store_true",
                            help="with --surface joint: fit s_t, trail's effort at flat relative to road (P = s_t v f_t(g))")
+            p.add_argument("--grade-form", choices=GRADE_FORMS, default="quad",
+                           help="grade factor: quad (default), or quad_linear: the quadratic inside +-25 %% grade and "
+                           "its tangent line beyond")
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
             p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")
@@ -127,9 +130,9 @@ def main(argv=None):
         groups = ["road" if s.sub_sport in ROAD else "trail" for s in sessions]
         for s, g in zip(sessions, groups):
             s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
-        model = RunGapSurfacesModel(trail_scale=args.trail_scale, tau_hr=args.tau_hr)
+        model = RunGapSurfacesModel(trail_scale=args.trail_scale, tau_hr=args.tau_hr, grade_form=args.grade_form)
     elif args.kind == "run":
-        model = RunGapModel(tau_hr=args.tau_hr)
+        model = RunGapModel(tau_hr=args.tau_hr, grade_form=args.grade_form)
     else:
         model = RidePowerModel(cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
                                slow_fall=not (args.no_slow_fall or args.tau_hr), tau_hr=args.tau_hr)  # fmt: skip
@@ -164,7 +167,8 @@ def main(argv=None):
             "Sessions": f"{len(sessions)} {args.kind}s, {span_txt}",
             "Weighting": f"{window}; effective number of sessions {f.ess:.1f}",
             "Loss": "soft-L1, 4 bpm scale" if args.robust else "least squares",
-            **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed} if args.kind == "run" else {}),
+            **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed,
+                "Grade factor": report.GRADE_FORM_TEXT[args.grade_form]} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on",
             **({"Fast time constant": "tau(HR) = tau exp(beta_tau (HR - 145) / 10), both ways"} if args.tau_hr else {}),
             **({"Trail effort factor": "s_t fitted: trail effort P = s_t v f_t(g)"} if joint and args.trail_scale else {}),
@@ -186,7 +190,8 @@ def main(argv=None):
             j = model.CURVE[surface] if joint else 5
             meta = dict(name=Path(out).name, source=f"hrmodel {version('hrmodel')}", surface=surface or args.surface,
                         until=until.isoformat(), weighting=window, grade_half_m=args.grade_half_m, speed=args.speed,
-                        n_sessions=len(ss), ess=round(f.ess, 2), a=f.theta[j], b=f.theta[j + 1], c=f.theta[j + 2])
+                        n_sessions=len(ss), ess=round(f.ess, 2), grade_form=args.grade_form, a=f.theta[j],
+                        b=f.theta[j + 1], c=f.theta[j + 2])
             path = f"{out}_{surface}_gapcurve.dat" if joint else f"{out}_gapcurve.dat"
             report.write_gapcurve(path, table, meta)
             files.append(path)

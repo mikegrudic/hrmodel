@@ -9,7 +9,7 @@ from test_fit import JOINT, JOINT_S, RUN, TRUE_SLOW, synth_joint, synth_runs, sy
 from hrmodel import report
 from hrmodel.cli import main, parse
 from hrmodel.fit import bootstrap, fit, grade_curve_table, jackknife
-from hrmodel.models import RunGapModel
+from hrmodel.models import GRADE_FORMS, RunGapModel, RunGapSurfacesModel
 
 LOCAL = Path(__file__).resolve().parent / "local"
 
@@ -106,6 +106,39 @@ def test_tau_hr_flag():
     assert not parse(["ride", "--data", "x"]).tau_hr
 
 
+def test_grade_form_flag():
+    assert parse(["run", "--data", "x"]).grade_form == "quad"
+    assert parse(["run", "--data", "x", "--grade-form", GRADE_FORMS[1]]).grade_form == GRADE_FORMS[1]
+    assert not hasattr(parse(["ride", "--data", "x"]), "grade_form")
+    with pytest.raises(SystemExit):
+        parse(["run", "--data", "x", "--grade-form", "cubic"])
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_grade_form_report(tmp_path, fitted, joint):
+    """Under the new form the report gives b and c as curvatures at flat and the slopes far from it; under the
+    quadratic it does not."""
+    new = GRADE_FORMS[1]
+    if joint:
+        ss, _, _ = synth_joint(3, 3, seed=5)
+        model = RunGapSurfacesModel(grade_form=new)
+    else:
+        ss, _ = synth_runs(4, seed=3)
+        model = RunGapModel(grade_form=new)
+    f = fit(model, ss, fix=TRUE_SLOW)
+    f.ensemble = jackknife(f)
+    report.write_markdown(tmp_path / "n.md", model, f, report.quantities(model, f), {"title": "t", "facts": {}})
+    md = (tmp_path / "n.md").read_text()
+    assert "uphill curvature up to +25 %" in md and "slope a + 0.5 b" in md and "0.5 c - a" in md
+    if joint:
+        assert "| b_t |" in md and "trail grade curve, uphill curvature up to +25 %" in md
+        assert "road grade curve, downhill curvature down to -25 %" in md
+    _, plain = fitted
+    report.write_markdown(tmp_path / "p.md", RUN, plain, report.quantities(RUN, plain), {"title": "t", "facts": {}})
+    assert "25 %" not in (tmp_path / "p.md").read_text()
+    assert set(report.GRADE_FORM_TEXT) == set(GRADE_FORMS)
+
+
 def test_trail_scale_needs_joint(tmp_path):
     with pytest.raises(SystemExit, match="--surface joint"):
         main(["run", "--data", str(tmp_path), "--trail-scale", "--out", str(tmp_path / "x")])
@@ -122,19 +155,30 @@ def test_too_few_sessions_exits(tmp_path):
 
 
 @pytest.mark.local
-@pytest.mark.parametrize("kind, tau_hr", [("run", False), ("ride", False), ("ride", True)])
-def test_cli_end_to_end(kind, tau_hr, tmp_path):
+@pytest.mark.parametrize("kind, tau_hr, form", [("run", False, "quad"), ("ride", False, None), ("ride", True, None),
+                                                ("run", True, GRADE_FORMS[1])])  # fmt: skip
+def test_cli_end_to_end(kind, tau_hr, form, tmp_path):
     data = LOCAL / "model_fit"
     if not data.exists():
         pytest.skip("model_fit/ not present; see tests/tools/make_model_goldens.py")
     out = tmp_path / "out" / kind
     main([kind, "--data", str(data), "--until", "2026-12-01", "--boot", "5", "--workers", "1", "--no-cv",
-          "--cache", str(tmp_path / "cache"), "--out", str(out)] + ["--tau-hr"] * tau_hr)  # fmt: skip
+          "--cache", str(tmp_path / "cache"), "--out", str(out)] + ["--tau-hr"] * tau_hr
+         + (["--grade-form", form] if form else []))  # fmt: skip
     md = Path(f"{out}.md").read_text()
     assert "| k |" in md and "| h_typ |" in md
     assert ("| beta_tau |" in md) == tau_hr and ("| tau_dn |" in md) == (kind == "ride" and not tau_hr)
     assert Path(f"{out}_draws.csv").exists() and Path(f"{out}_sessions.csv").exists()
     assert Path(f"{out}_gapcurve.dat").exists() == (kind == "run")
+    if kind == "run":
+        assert f"- Grade factor: {report.GRADE_FORM_TEXT[form]}" in md
+        assert ("uphill curvature up to +25 %" in md) == (form != "quad")  # the model fitted has the form
+        meta = json.loads(Path(f"{out}_gapcurve.dat").read_text().splitlines()[1][len("# meta: ") :])
+        assert meta["grade_form"] == form
+        model = RunGapModel(grade_form=form, tau_hr=tau_hr)
+        data_ = np.loadtxt(f"{out}_gapcurve.dat", ndmin=2)
+        theta = np.r_[np.zeros(5), meta["a"], meta["b"], meta["c"]]
+        assert np.allclose(data_[:, 1], model.grade_factor(theta, data_[:, 0]), rtol=1e-12, atol=0)
 
 
 @pytest.mark.local

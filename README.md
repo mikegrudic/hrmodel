@@ -12,7 +12,8 @@ Both share one set of dynamics:
     dW/dt  = max(0, P - p_d) - W / tau_w
 
 P is the effort. For runs it is grade-adjusted speed v * f(grade), with
-f = 1 + a x + (b uphill, c downhill) x^2 and x = grade / 100. For rides it is
+f = 1 + a x + (b uphill, c downhill) x^2 and x = grade / 100 (straight past
+±25 % with `--grade-form quad_linear`, below). For rides it is
 (power + c_cad * (cadence - 80)) / 100 W. h is a baseline fitted to each
 session, and W is a slow stage that makes HR creep up through a sustained effort.
 
@@ -57,6 +58,32 @@ gained nothing on all the rides or on the runs (0.10 bpm on the 18 rides). k
 came out 9 to 23 % higher and the typical baseline 4 to 9 bpm lower. On the author's trail runs it
 helped too, by 0.08 to 0.12 bpm. The dependence is on absolute HR, so check it
 on your own data (the summary's held-out error) before relying on it.
+
+With `--grade-form quad_linear` the grade factor is the same quadratic inside
+±25 % grade and its tangent line beyond:
+
+    f = 1 + a x + (b uphill, c downhill) q(x),
+    q(x) = x^2 for |x| < 0.25, 0.5 |x| - 0.0625 beyond
+
+Inside ±25 % it is the quadratic exactly, so road runs, which seldom get that
+steep, fit as before; a, b and c keep their meaning (slope and half the
+curvature at flat). Past ±25 % f rises at a constant rate, a + 0.5 b per unit
+of grade uphill and 0.5 c - a per unit of descent, instead of ever faster. The
+quadratic overshoots there: it over-predicted heart rate on the author's
+descents steeper than -35 % (60 s average grade) by 3 to 6 bpm, and it climbs
+without limit when extrapolated. Minetti et al. (2002) measured the cost of
+running rise about linearly past ±20 %, by 11.8 per unit grade uphill and 2.6
+downhill relative to flat running; fitted to the author's trail runs, the
+straight parts came out at 11 to 12.5 uphill and about 4 downhill.
+
+Held out (three-fold cross-validation by session) on five sets of the author's
+runs, it lowered the error on the three trail sets by 0.02 to 0.04 bpm RMS
+(clearly on the largest, within noise on the two smaller), by 0.07 to 0.24 bpm
+in the stretches steeper than ±25 %, and changed the two road sets by +0.001
+and +0.005 bpm, within noise. Smooth forms with the same slopes on steep grades
+(log-cosh, hyperbolic, and a generalized hyperbolic with a sharper knee) did as
+well or slightly better on trail, but cost road runs 0.003 to 0.008 bpm more,
+at or beyond the edge of noise, because they leave the quadratic before 25 %.
 
 Uncertainties come from refitting to sessions resampled with replacement. The
 seconds within one session are too strongly correlated to count as independent.
@@ -104,6 +131,7 @@ Runs without altitude are skipped.
 | `--threshold` | Fits p_d (rides) |
 | `--no-slow-fall` | One tau for falling HR as for rising, instead of fitting tau_dn (rides) |
 | `--tau-hr` | The fast time constant depends on HR, tau(HR) = tau exp(beta_tau (HR - 145) / 10); on rides in place of tau_dn |
+| `--grade-form quad_linear` | The grade factor is the quadratic inside ±25 % and its tangent line beyond (runs) |
 | `--boot N` | Number of bootstrap resamples (default 200) |
 | `--workers N` | Processes for the bootstrap |
 | `--no-cv` | Skips held-out error |
@@ -143,7 +171,8 @@ The engine is importable on its own:
 - `hrmodel.sessions`: loading, cleaning and selecting activities.
 - `hrmodel.models`: the model contract plus `RunGapModel`, `RunGapSurfacesModel` (joint road + trail; reads a
   session channel `trail`, 1 on trail and 0 on road; `trail_scale=True` adds s_t) and `RidePowerModel`. Each
-  takes `tau_hr=True` for tau(HR), which appends beta_tau (and, on rides, drops tau_dn).
+  takes `tau_hr=True` for tau(HR), which appends beta_tau (and, on rides, drops tau_dn). The run models take
+  `grade_form="quad_linear"`, stored in the fit's model options; `grade_f` evaluates either form.
 - `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
   baseline too), cross-validation, rolling fits and grade-curve tables.
 

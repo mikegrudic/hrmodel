@@ -5,6 +5,8 @@ import pytest
 from numba import njit
 
 from hrmodel.models import (
+    GRADE_FORMS,
+    GRADE_KNEE,
     HRModel,
     Param,
     RidePowerModel,
@@ -12,6 +14,8 @@ from hrmodel.models import (
     RunGapSurfacesModel,
     cadence_watts,
     check_model,
+    grade_f,
+    grade_slopes,
     load_model,
     quad_f,
     simulate,
@@ -240,9 +244,11 @@ def test_tau_hr_option():
     ],
 )
 def test_old_options_rebuild_the_model_without_tau_hr(cls, stored):
-    """Options stored by fits made before tau_hr rebuild the option-off model, with the options they had."""
+    """Options stored by fits made before tau_hr or grade_form rebuild the option-off model, with the options they
+    had: one tau, the quadratic grade factor."""
     m = cls(**stored)
     assert not m.tau_hr and "beta_tau" not in m.names and m.options == stored
+    assert getattr(m, "grade_form", "quad") == "quad"
 
 
 def test_joint_tau_hr_is_not_held_with_a_surface():
@@ -375,6 +381,105 @@ def test_grade_factor():
     fixed = RunGapModel(curve=lambda g: 1 + 0.03 * g)
     assert fixed.names == ("k", "tau", "d", "p_d", "tau_w")
     assert fixed.grade_factor(RUN_THETA[:5], 10.0) == pytest.approx(1.3)
+
+
+# --- grade forms ----------------------------------------------------------------------------------------------
+
+NEW = GRADE_FORMS[1]
+GRID = np.r_[np.linspace(-150.0, 150.0, 6001), -0.0, 1e-9, -1e-9, -25.0, 25.0]
+
+
+def _quad_before(a, b, c, grade_pct):
+    """quad_f before grade forms (hrmodel 17b20b5), with its arithmetic unchanged."""
+    g = np.asarray(grade_pct, float)
+    return np.maximum(1 + a * (g / 100) + np.where(g < 0, c, b) * (g / 100) ** 2, 0.1)
+
+
+def test_quad_form_unchanged_bit_for_bit():
+    """grade_form "quad", the default, is the grade factor and prediction of fits made before the option."""
+    a, b, c = RUN_THETA[5:8]
+    old = _quad_before(a, b, c, GRID)
+    for f in (RunGapModel().grade_factor(RUN_THETA, GRID), RunGapModel(grade_form="quad").grade_factor(RUN_THETA, GRID),
+              RunGapSurfacesModel().grade_factor(JOINT_THETA, GRID), quad_f(a, b, c, GRID), grade_f(a, b, c, GRID)):  # fmt: skip
+        assert np.array_equal(f, old)
+    assert np.array_equal(RunGapSurfacesModel().grade_factor(JOINT_THETA, GRID, "trail"),
+                          _quad_before(*JOINT_THETA[8:11], GRID))  # fmt: skip
+    assert np.array_equal(quad_f(-20.0, 0.0, 0.0, GRID), _quad_before(-20.0, 0.0, 0.0, GRID))  # the floor
+    s, _ = mixed_session(seed=2)
+    s.channels["g"] = 40 * np.sin(s.t / 150)
+    h = np.full(len(s.t), 95.0)
+    P = s.channels["v"] * _quad_before(a, b, c, s.channels["g"])
+    want = simulate(s.dt, s.gap, s.reset, s.hr, P, h, *RUN_THETA[:5])[0]
+    assert np.array_equal(RunGapModel(grade_form="quad").predict(RUN_THETA, h, s), want)
+
+
+@pytest.mark.parametrize("abc", [(4.0, 15.0, 14.0), (3.2, 20.0, 16.0), (-1.0, 8.0, 30.0)])
+def test_new_form_is_the_quadratic_at_flat(abc):
+    """Value 1, slope a and curvature 2b uphill, 2c downhill at g = 0, as the quadratic, from one-sided
+    differences; bit for bit the quadratic inside the knee."""
+    a, b, c = abc
+    e = 1e-3  # % grade
+    for side, q in ((1, b), (-1, c)):
+        f0, f1, f2 = (grade_f(a, b, c, side * k * e, NEW) for k in range(3))
+        x = e / 100
+        assert f0 == 1.0
+        assert side * (f1 - f0) / x == pytest.approx(a + side * q * x, rel=1e-9)
+        assert (f2 - 2 * f1 + f0) / x**2 == pytest.approx(2 * q, rel=1e-5)
+    g = GRID[np.abs(GRID) < 100 * GRADE_KNEE]
+    assert np.array_equal(grade_f(a, b, c, g, NEW), quad_f(a, b, c, g))  # the same quadratic up to the knee
+
+
+@pytest.mark.parametrize("abc", [(4.0, 15.0, 14.0), (3.2, 20.0, 16.0)])
+def test_new_form_is_linear_far_from_flat(abc):
+    """Its slope per unit grade is a + 2 b GRADE_KNEE uphill and 2 c GRADE_KNEE - a per unit |grade| downhill past
+    the knee, as grade_slopes says, and continuous there; it never curves the other way (convex on each side)."""
+    a, b, c = abc
+    up, dn = grade_slopes(a, b, c, NEW)
+    assert (up, dn) == (a + 2 * b * GRADE_KNEE, 2 * c * GRADE_KNEE - a)
+    assert grade_slopes(a, b, c) == (np.inf, np.inf)
+    for g, want in ((2000.0, up), (-2000.0, dn), (26.0, up), (-26.0, dn), (25.0 + 1e-6, up), (-25.0 - 1e-6, dn)):
+        f = grade_f(a, b, c, np.array([g - 1e-6, g + 1e-6]), NEW, floor=-np.inf)
+        assert abs(f[1] - f[0]) / 2e-8 == pytest.approx(want, rel=1e-5)
+    k = 100 * GRADE_KNEE  # the quadratic's own slope where it hands over
+    for g, side, q in ((k - 1e-6, 1, b), (-k + 1e-6, -1, c)):
+        f = grade_f(a, b, c, np.array([g - 1e-6, g + 1e-6]), NEW, floor=-np.inf)
+        assert side * (f[1] - f[0]) / 2e-8 == pytest.approx(side * a + 2 * q * GRADE_KNEE, rel=1e-5)
+    g = np.linspace(-150, 150, 3001)
+    term = grade_f(0.0, 1.0, 1.0, g, NEW, floor=-np.inf) - 1  # the curvature term alone
+    assert np.all(np.diff(term, 2)[g[1:-1] != 0] >= -1e-12)
+    assert np.all(term <= (g / 100) ** 2 + 1e-15)  # never above the quadratic
+
+
+def test_grade_form_option():
+    """quad, the default, stores no option, so fits made before it rebuild unchanged; the other form is stored and
+    rebuilt, alone or with the other options; the parameters are the same either way."""
+    assert RunGapModel().grade_form == "quad" and RunGapModel(grade_form="quad").options == {}
+    m = RunGapModel(grade_form=NEW, tau_hr=True)
+    assert m.options == {"tau_hr": True, "grade_form": NEW} and m.names == RunGapModel(tau_hr=True).names
+    assert RunGapModel(**m.options).grade_form == NEW and m.version == RunGapModel.version
+    j = RunGapSurfacesModel(trail_scale=True, grade_form=NEW)
+    assert j.options == {"trail_scale": True, "grade_form": NEW} and RunGapSurfacesModel(**j.options).grade_form == NEW
+    assert j.names == RunGapSurfacesModel(trail_scale=True).names
+    theta = np.r_[JOINT_THETA, 1.1]
+    for surface, i in (("road", 5), ("trail", 8)):
+        assert np.array_equal(j.grade_factor(theta, GRID, surface), grade_f(*theta[i : i + 3], GRID, NEW))
+    with pytest.raises(ValueError, match="grade_form"):
+        RunGapModel(grade_form="cubic")
+    with pytest.raises(ValueError, match="fixed curve"):
+        RunGapModel(curve=lambda g: g * 0 + 1, grade_form=NEW)
+    with pytest.raises(ValueError, match="grade form"):
+        grade_f(1.0, 1.0, 1.0, 5.0, "cubic")
+
+
+def test_new_form_predicts_with_its_grade_factor():
+    s, _ = mixed_session(seed=3)
+    s.channels["g"] = 45 * np.sin(s.t / 150)
+    h = np.full(len(s.t), 95.0)
+    m = RunGapModel(grade_form=NEW)
+    P = s.channels["v"] * grade_f(*RUN_THETA[5:8], s.channels["g"], NEW)
+    assert np.array_equal(m.predict(RUN_THETA, h, s), simulate(s.dt, s.gap, s.reset, s.hr, P, h, *RUN_THETA[:5])[0])
+    assert not np.allclose(m.predict(RUN_THETA, h, s), RunGapModel().predict(RUN_THETA, h, s))
+    assert check_model(m) == [] and check_model(RunGapSurfacesModel(grade_form=NEW)) == []
 
 
 def test_cadence_term():

@@ -12,6 +12,9 @@ trail run model gives each surface its own grade curve and, optionally, trail's 
 
 With the option tau_hr, the fast time constant depends on HR instead: tau * exp(beta_tau (HR - 145) / 10) both ways,
 tau being its value at 145 bpm. beta_tau is the last parameter, and a ride model with it has no tau_dn.
+
+The run models' grade factor is quadratic on each side of flat (grade_form "quad"), or with grade_form
+"quad_linear" the same quadratic inside +-25 % and its tangent line beyond (grade_f).
 """
 
 import importlib.util
@@ -115,6 +118,44 @@ def quad_f(a, b, c, grade_pct):
     return np.maximum(1 + a * (g / 100) + np.where(g < 0, c, b) * (g / 100) ** 2, 0.1)
 
 
+GRADE_FLOOR = 0.1
+GRADE_FORMS = ("quad", "quad_linear")
+GRADE_KNEE = 0.25  # |x| past which quad_linear is straight
+
+
+def steep_term(x):
+    """quad_linear's term in place of x^2: x^2 for |x| < GRADE_KNEE, beyond that its tangent there,
+    K (2 |x| - K) with K = GRADE_KNEE, so value and slope are continuous."""
+    ax = np.abs(x)
+    return np.where(ax < GRADE_KNEE, x * x, GRADE_KNEE * (2 * ax - GRADE_KNEE))
+
+
+def grade_f(a, b, c, grade_pct, form="quad", floor=GRADE_FLOOR):
+    """The grade factor of a grade form, floored: "quad" is quad_f, 1 + a x + (b uphill, c downhill) x^2;
+    "quad_linear" puts steep_term(x) in place of x^2, so it is quad_f inside +-25 % and straight beyond. a, b, c
+    may be arrays that broadcast against grade_pct."""
+    g = np.asarray(grade_pct, float)
+    if form == "quad":
+        return np.maximum(1 + a * (g / 100) + np.where(g < 0, c, b) * (g / 100) ** 2, floor)
+    if form == "quad_linear":
+        return np.maximum(1 + a * (g / 100) + np.where(g < 0, c, b) * steep_term(g / 100), floor)
+    raise ValueError(f"grade form must be one of {GRADE_FORMS}, not {form!r}")
+
+
+def grade_slopes(a, b, c, form="quad"):
+    """(uphill, downhill) slope of the unfloored grade factor per unit |x| on steep grades: for quad_linear past
+    the knee, a + 2 b K and 2 c K - a; unbounded for quad."""
+    if form == "quad":
+        return np.inf, np.inf
+    return a + 2 * b * GRADE_KNEE, 2 * c * GRADE_KNEE - a
+
+
+def _check_form(form):
+    if form not in GRADE_FORMS:
+        raise ValueError(f"grade_form must be one of {GRADE_FORMS}, not {form!r}")
+    return form
+
+
 PACE_10, PACE_8 = 1609.344 / 600, 1609.344 / 480  # 10:00 and 8:00 per mile, m/s
 
 
@@ -128,20 +169,25 @@ def _beta(model, theta):
 
 
 class RunGapModel(HRModel):
-    """Runs: P = v * f(g) with f the quadratic grade factor (a, b, c), or a fixed curve f(grade_pct) when given
-    (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d and
-    tau_w, which are then unidentified. tau_hr: the fast time constant depends on HR (beta_tau, last)."""
+    """Runs: P = v * f(g) with f the grade factor (a, b, c) of grade_form (grade_f), or a fixed curve f(grade_pct)
+    when given (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d
+    and tau_w, which are then unidentified. tau_hr: the fast time constant depends on HR (beta_tau, last)."""
 
     version = 1
     channels = ("v", "g")
 
-    def __init__(self, curve=None, tau_hr=False):
+    def __init__(self, curve=None, tau_hr=False, grade_form="quad"):
         self.curve = curve
         self.tau_hr = bool(tau_hr)
+        self.grade_form = _check_form(grade_form)
+        if curve is not None and grade_form != "quad":
+            raise ValueError("a fixed curve has no grade form")
         self.name = "run_gap" if curve is None else "run_gap_fixed_curve"
         self.options = {} if curve is None else {"curve": getattr(curve, "__name__", repr(curve))}
         if self.tau_hr:  # off: as fits made before the option
             self.options["tau_hr"] = True
+        if grade_form != "quad":  # quad: as fits made before the option
+            self.options["grade_form"] = grade_form
         p = [
             Param("k", 12.0, 0.0, 100.0),
             Param("tau", 45.0, 5.0, 300.0),
@@ -158,7 +204,9 @@ class RunGapModel(HRModel):
     def grade_factor(self, theta, grade_pct):
         if self.curve is not None:
             return np.asarray(self.curve(np.asarray(grade_pct, float)), float)
-        return quad_f(theta[5], theta[6], theta[7], grade_pct)
+        if self.grade_form == "quad":
+            return quad_f(theta[5], theta[6], theta[7], grade_pct)
+        return grade_f(theta[5], theta[6], theta[7], grade_pct, self.grade_form)
 
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
@@ -191,7 +239,8 @@ class RunGapSurfacesModel(HRModel):
 
     With trail_scale, trail's effort is P = s_t v f_t(g): s_t is the effort of flat trail running relative to road
     at the same speed (1: the same), the multiplicative part of trail's difference, as the trail offset is the
-    additive part. f_t still passes through 1 at g = 0, so grade_factor stays grade-only. tau_hr as in run_gap."""
+    additive part. f_t still passes through 1 at g = 0, so grade_factor stays grade-only. tau_hr and grade_form
+    (both curves) as in run_gap."""
 
     name = "run_gap_surfaces"
     version = 1
@@ -199,10 +248,13 @@ class RunGapSurfacesModel(HRModel):
     CURVE = {"road": 5, "trail": 8}  # index of each surface's a in theta
     S_T = 11  # index of s_t, with trail_scale
 
-    def __init__(self, trail_scale=False, tau_hr=False):
+    def __init__(self, trail_scale=False, tau_hr=False, grade_form="quad"):
         self.trail_scale, self.tau_hr = bool(trail_scale), bool(tau_hr)
+        self.grade_form = _check_form(grade_form)
         # each option off: as fits made before it
         self.options = {k: True for k, on in (("trail_scale", self.trail_scale), ("tau_hr", self.tau_hr)) if on}
+        if grade_form != "quad":
+            self.options["grade_form"] = grade_form
         curve = (Param("a_t", 3.0, -50.0, 50.0), Param("b_t", 12.0, -200.0, 200.0), Param("c_t", 12.0, -200.0, 200.0))
         scale = (Param("s_t", 1.0, 0.5, 2.0),) if self.trail_scale else ()
         self.params = RunGapModel().params + curve + scale + ((beta_tau_param(),) if self.tau_hr else ())
@@ -211,7 +263,9 @@ class RunGapSurfacesModel(HRModel):
         if surface not in self.CURVE:
             raise ValueError(f"surface must be one of {tuple(self.CURVE)}, not {surface!r}")
         j = self.CURVE[surface]
-        return quad_f(theta[j], theta[j + 1], theta[j + 2], grade_pct)
+        if self.grade_form == "quad":
+            return quad_f(theta[j], theta[j + 1], theta[j + 2], grade_pct)
+        return grade_f(theta[j], theta[j + 1], theta[j + 2], grade_pct, self.grade_form)
 
     def scale(self, theta, surface="road"):
         """Effort per unit of grade-adjusted speed on a surface, relative to road: s_t on trail, else 1."""

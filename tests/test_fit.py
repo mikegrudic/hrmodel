@@ -445,6 +445,26 @@ def test_tau_hr_fits_round_trip_and_old_fits_rebuild(tmp_path, rides):
     assert g.names[-1] == "beta_tau" and g.model_version == 2
 
 
+def test_grade_form_fits_round_trip(tmp_path, data, base):
+    """A fit with the new grade form stores it and rebuilds its model, predicting as the fit did bit for bit; the
+    grade-curve table follows the form."""
+    import json
+
+    from hrmodel.models import GRADE_FORMS
+
+    ss = data[0]
+    new = fit(RunGapModel(grade_form=GRADE_FORMS[1]), ss, start=dict(zip(base.names, base.theta)), multistart=False)
+    new.save(tmp_path / "new")
+    res = json.loads((tmp_path / "new" / "result.json").read_text())
+    assert res["model"] == {"name": "run_gap", "version": 1, "options": {"grade_form": GRADE_FORMS[1]}}
+    g = Fit.load(tmp_path / "new")
+    m = RunGapModel(**g.model_options)
+    assert m.grade_form == GRADE_FORMS[1] and m.names == g.names
+    assert all(np.array_equal(m.predict(g.theta, h[s.seg], s), p) for h, s, p in zip(g.h, ss, new.pred))
+    tab = grade_curve_table(m, jackknife(new), ss, min_minutes=1.0)
+    assert np.array_equal(tab["f"], m.grade_factor(new.theta, tab["grade_pct"]))
+
+
 @pytest.mark.slow
 def test_jackknife_and_bootstrap_spreads_agree():
     ss, _ = synth_runs(30, 11, minutes=40, noise=1.5, phi=0.95, scatter_a=0.6, scatter_k=1.0)

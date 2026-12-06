@@ -53,6 +53,16 @@ TAU_HR = {
     "tau": "s; time constant of the fast response at HR 145 bpm, rising and falling",
     "beta_tau": "per 10 bpm; HR dependence of the fast time constant, tau(HR) = tau exp(beta_tau (HR - 145) / 10)",
 }
+# the grade factor as the summary states it, and b and c under quad_linear
+GRADE_FORM_TEXT = {
+    "quad": "quadratic, f = 1 + a x + (b uphill, c downhill) x^2 with x = grade / 100",
+    "quad_linear": "quadratic inside +-25 % grade, its tangent line beyond: f = 1 + a x + (b uphill, c downhill) q(x), "
+    "q = x^2 for |x| < 0.25, 0.5 |x| - 0.0625 beyond",
+}
+STEEP = {
+    "b": "grade curve, uphill curvature up to +25 %; beyond, f is straight with slope a + 0.5 b",
+    "c": "grade curve, downhill curvature down to -25 %; beyond, f is straight, rising by 0.5 c - a per unit of descent",
+}
 MEANING["run_gap_surfaces"] = {
     **MEANING["run_gap"],
     **{k: MEANING["run_gap"][k].replace("grade curve", "road grade curve") for k in ("a", "b", "c")},
@@ -123,6 +133,11 @@ def write_markdown(path, model, fit, q, header, cv_rmse=None):
         return rows
 
     means = {**MEANING.get(model.name, {}), **(TAU_HR if getattr(model, "tau_hr", False) else {})}
+    if getattr(model, "grade_form", "quad") != "quad":
+        means.update(STEEP)
+        if model.name == "run_gap_surfaces":
+            means.update({f"{k}_t": v.replace("grade curve", "trail grade curve") for k, v in STEEP.items()})
+            means.update({k: v.replace("grade curve", "road grade curve") for k, v in STEEP.items()})
     lines += ["## Parameters", ""] + table(fit.names, lambda n: means.get(n, "")) + [""]
     lines += ["## Derived quantities (less correlated)", ""]
     lines += table([n for n in q if n not in fit.names], meaning) + [""]
