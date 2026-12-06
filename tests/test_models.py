@@ -1,10 +1,12 @@
 import copy
+import pickle
 
 import numpy as np
 import pytest
 from numba import njit
 
 from hrmodel.models import (
+    CAD_FORMS,
     GRADE_FORMS,
     GRADE_KNEE,
     HRModel,
@@ -405,6 +407,72 @@ def test_kept_exponentials_unchanged_bit_for_bit(tau_dn, beta):
     old = _simulate_every_exp(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, tau_dn, 0.02, 2.0, 700.0, beta)
     new = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0, tau_dn, beta_tau=beta)
     assert np.array_equal(old[0], new[0]) and np.array_equal(old[1], new[1])
+
+
+def _steady_curve(g):
+    return 1 + 0.03 * g
+
+
+JAC_THETA = {"run": RUN_THETA, "joint": JOINT_THETA, "ride": np.r_[RIDE_THETA[:3], 1.2, RIDE_THETA[4:]]}
+JAC_MODELS = [
+    *[(RunGapModel(tau_hr=th, grade_form=f), "run") for th in (False, True) for f in GRADE_FORMS],
+    *[(RunGapSurfacesModel(ts, tau_hr=th, grade_form=f), "joint")
+      for ts in (False, True) for th in (False, True) for f in GRADE_FORMS],
+    *[(RunGapModel(curve=_steady_curve, tau_hr=th), "run") for th in (False, True)],
+    *[(RidePowerModel(cad, **o), "ride")
+      for cad in (*CAD_FORMS, None) for o in ({"threshold": True}, {"slow_fall": False}, {"tau_hr": True})],
+]  # fmt: skip
+
+
+def jac_session():
+    """mixed_session with three baseline segments, grades past the knee and the floor, trail and road, and
+    some coasting."""
+    s, P = mixed_session(n=4000, seed=5)
+    t = s.t
+    ch = {"v": P, "g": 35 * np.sin(t / 200), "trail": (np.sin(t / 500) > 0).astype(float), "w": 60 * P,
+          "cad": np.where(np.sin(t / 7) > 0.9, 0.0, 85 + 10 * np.sin(t / 50))}  # fmt: skip
+    from hrmodel.sessions import split_segments
+
+    return split_segments(make_session(t, s.hr, ch), 1500.0)
+
+
+@pytest.mark.parametrize("model, kind", JAC_MODELS, ids=lambda x: str(getattr(x, "options", x)))
+def test_exact_jacobian_matches_finite_differences(model, kind):
+    """The sensitivities propagated along the recursion against central differences of predict, every
+    parameter and segment baseline; tau_hr models also pass check_model's own test of jac."""
+    s = jac_session()
+    extra = {"s_t": 1.1, "beta_tau": 0.25}
+    theta = np.array([extra[n] if n in extra else JAC_THETA[kind][i] for i, n in enumerate(model.names)])
+    h = 95.0 + 5.0 * s.seg
+    Jt, Jh = model._jac(theta, h, s)
+    assert Jt.shape == (len(s.t), len(theta)) and Jh.shape == (len(s.t), s.n_seg) == (4000, 3)
+    for j in range(len(theta) + s.n_seg):
+        if j < len(theta):
+            step = 1e-6 * max(1.0, abs(theta[j]))
+            up, dn = theta.copy(), theta.copy()
+            up[j] += step
+            dn[j] -= step
+            num = (model.predict(up, h, s) - model.predict(dn, h, s)) / (2 * step)
+            ana = Jt[:, j]
+        else:
+            bump = 1e-4 * (s.seg == j - len(theta))
+            num = (model.predict(theta, h + bump, s) - model.predict(theta, h - bump, s)) / 2e-4
+            ana = Jh[:, j - len(theta)]
+        ok = np.isfinite(num)
+        assert np.abs(ana[ok] - num[ok]).max() <= 1e-6 * max(np.abs(num[ok]).max(), 1e-9), j
+    assert hasattr(model, "jac") == model.tau_hr
+    if model.tau_hr:
+        assert check_model(model) == []
+
+
+def test_jacobian_survives_pickling():
+    """Worker processes get the model pickled, its jac with it."""
+    m = pickle.loads(pickle.dumps(RunGapModel(tau_hr=True, grade_form=NEW)))
+    s = jac_session()
+    theta = np.r_[RUN_THETA, 0.25]
+    h = np.full(len(s.t), 95.0)
+    assert all(np.array_equal(a, b) for a, b in zip(m.jac(theta, h, s), m._jac(theta, h, s)))
+    assert not hasattr(pickle.loads(pickle.dumps(RunGapModel())), "jac")
 
 
 def test_baseline_per_sample():

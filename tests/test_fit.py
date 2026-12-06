@@ -424,6 +424,27 @@ def test_tau_hr_recovery(kind):
     assert np.median(one.rms) > 1.5 * np.median(f.rms)
 
 
+@pytest.mark.parametrize("kind", ["run", "ride"])
+def test_tau_hr_fits_with_its_jacobian_as_with_finite_differences(kind):
+    """A tau_hr model fits with its exact Jacobian; the same model without it (finite differences) reaches the
+    same fit, to within the optimizer's stopping tolerance."""
+
+    def model():
+        return RunGapModel(tau_hr=True, grade_form="quad_linear") if kind == "run" else RidePowerModel(tau_hr=True)
+
+    ss, _ = synth_tau_hr(kind, 4, 7, 0.3)
+    fix = TRUE_SLOW if kind == "run" else {}
+    exact, fd = model(), model()
+    calls = []
+    exact.jac = lambda *a: calls.append(1) or exact._jac(*a)
+    del fd.jac
+    a, b = fit(exact, ss, fix=fix), fit(fd, ss, fix=fix)
+    assert calls and a.free == b.free
+    assert np.allclose(a.theta, b.theta, rtol=1e-4, atol=0)
+    assert a.cost == pytest.approx(b.cost, rel=1e-9)
+    assert np.allclose(np.concatenate(a.h), np.concatenate(b.h), rtol=0, atol=1e-3)
+
+
 def test_tau_hr_fits_round_trip_and_old_fits_rebuild(tmp_path, rides):
     """A fit's stored options rebuild its model: one made before tau_hr existed the option-off model, predicting
     as the fit did bit for bit; one made with it, the tau_hr model."""

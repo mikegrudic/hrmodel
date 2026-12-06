@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import least_squares
-from scipy.sparse import coo_matrix, csr_matrix, issparse
+from scipy.sparse import csr_matrix, issparse
 
 from .models import load_model
 from .sessions import atomic_write, to_seconds
@@ -126,25 +126,30 @@ class _Problem:
         r, c = np.concatenate(r), np.concatenate(c)
         return csr_matrix((np.ones(len(r), bool), (r, c)), shape=(m, self.hoff[-1]))
 
+    def _csr_structure(self):
+        """CSR indices and indptr of the model Jacobian: each row holds the free theta columns, then its
+        session's baseline columns, so the row-major blocks are its data in order."""
+        if not hasattr(self, "_csr"):
+            idx, lens = [], []
+            for i, rows, _ in self._blocks():
+                cols = np.r_[np.arange(self.nf), self.hoff[i] + np.arange(self.nseg[i])]
+                idx.append(np.tile(cols, len(rows)))
+                lens.append(np.full(len(rows), len(cols)))
+            self._csr = np.concatenate(idx), np.r_[0, np.cumsum(np.concatenate(lens))]
+        return self._csr
+
     def jacobian(self, x):
         """From the model's own jac."""
         theta = self.theta(x)
-        r, c, v = [], [], []
-        for i, rows, _ in self._blocks():
-            s = self.sessions[i]
+        v = []
+        for i, s in enumerate(self.sessions):
             Jt, Jh = self.model.jac(theta, self.h(x, i), s)
-            blk = np.hstack([np.asarray(Jt)[:, self.free], np.asarray(Jh)])[:: self.stride]
+            blk = np.hstack([np.asarray(Jt)[:: self.stride, self.free], np.asarray(Jh)[:: self.stride]])
             blk[np.isnan(s.hr[:: self.stride])] = 0.0
             if not (self.unit or self.robust):
                 blk *= np.sqrt(self.w[i])
-            cols = np.r_[np.arange(self.nf), self.hoff[i] + np.arange(self.nseg[i])]
-            rr, cc = np.indices(blk.shape)
-            r.append(rows[rr.ravel()])
-            c.append(cols[cc.ravel()])
             v.append(blk.ravel())
-        return coo_matrix(
-            (np.concatenate(v), (np.concatenate(r), np.concatenate(c))), (self.roff[-1], self.hoff[-1])
-        ).tocsr()
+        return csr_matrix((np.concatenate(v), *self._csr_structure()), shape=(self.roff[-1], self.hoff[-1]))
 
     def soft_l1(self, z):
         """Weighted soft-L1 loss (scipy's loss callable)."""

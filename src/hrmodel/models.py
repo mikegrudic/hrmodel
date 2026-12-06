@@ -125,6 +125,99 @@ def _simulate(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, tau_w, beta_
     return hr, W
 
 
+# columns of _sensitivities' J ahead of the effort columns
+J_K, J_TAU, J_TAU_DN, J_D, J_PD, J_TW, J_BETA = range(7)
+N_CORE = 7
+
+
+@njit(cache=True)
+def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
+    """_simulate's HR and its exact derivatives, propagated along the recursion. J's columns: the N_CORE
+    dynamics parameters (J_K ... J_BETA), then one per column of dP (dP[:, j] = dP/dtheta_j per sample), then
+    one per segment baseline."""
+    n = len(dt)
+    m = dP.shape[1]
+    nc = N_CORE + m + nseg
+    hr = np.empty(n)
+    J = np.empty((n, nc))
+    Sx = np.zeros(nc)  # dx/dcolumn
+    Sw = np.zeros(nc)  # dw/dcolumn
+    x, w = np.nan, 0.0
+    for i in range(n):
+        if not np.isnan(hr_obs[i]):
+            x = hr_obs[i]
+            break
+    dt_w = dt_up = dt_dn = np.nan
+    e = E_up = E_dn = 0.0
+    for i in range(n):
+        if reset[i]:
+            eg = np.exp(-gap[i] / tau_w)
+            for j in range(nc):
+                Sw[j] *= eg
+            Sw[J_TW] += w * eg * gap[i] / (tau_w * tau_w)
+            w *= eg
+            if not np.isnan(hr_obs[i]):
+                x = hr_obs[i]
+                for j in range(nc):
+                    Sx[j] = 0.0
+        else:
+            if dt[i] != dt_w:
+                dt_w, e = dt[i], np.exp(-dt[i] / tau_w)
+            on = P[i] > p_d
+            drive = max(0.0, P[i] - p_d)
+            gain = tau_w * (1.0 - e) if on else 0.0
+            dw_tw = w * e * dt[i] / (tau_w * tau_w) + drive * ((1.0 - e) - e * dt[i] / tau_w)
+            w = w * e + drive * tau_w * (1.0 - e)
+            eq = h[i] + k * P[i] + d * w
+            down = eq < x
+            tc0 = tau_dn if down else tau
+            tc = tc0
+            if beta_tau != 0.0:
+                tc *= np.exp(beta_tau * (x - TAU_HR_REF) / 10.0)
+                E = np.exp(-dt[i] / tc)
+            elif down:
+                if dt[i] != dt_dn:
+                    dt_dn, E_dn = dt[i], np.exp(-dt[i] / tc)
+                E = E_dn
+            else:
+                if dt[i] != dt_up:
+                    dt_up, E_up = dt[i], np.exp(-dt[i] / tc)
+                E = E_up
+            A = 1.0 - E
+            c1 = E * dt[i] / tc * (eq - x)  # (eq - x) dA/d(log tc)
+            keep = E - c1 * beta_tau / 10.0  # dx_new/dx through the step's decay and its tau(HR)
+            # dynamics parameters
+            Sw[J_TW] = Sw[J_TW] * e + dw_tw
+            Sw[J_PD] = Sw[J_PD] * e - gain
+            for j in range(N_CORE):
+                if j != J_TW and j != J_PD:
+                    Sw[j] *= e
+            for j in range(N_CORE):
+                seq = d * Sw[j]
+                if j == J_K:
+                    seq += P[i]
+                elif j == J_D:
+                    seq += w
+                Sx[j] = Sx[j] * keep + seq * A
+            jt = J_TAU_DN if down else J_TAU
+            Sx[jt] -= c1 / tc0
+            Sx[J_BETA] -= c1 * (x - TAU_HR_REF) / 10.0
+            # effort parameters
+            for j in range(m):
+                c = N_CORE + j
+                Sw[c] = Sw[c] * e + gain * dP[i, j]
+                Sx[c] = Sx[c] * keep + (k * dP[i, j] + d * Sw[c]) * A
+            # baselines
+            for j in range(N_CORE + m, nc):
+                Sw[j] *= e
+                Sx[j] = Sx[j] * keep + d * Sw[j] * A
+            Sx[N_CORE + m + seg[i]] += A
+            x += (eq - x) * A
+        hr[i] = x
+        for j in range(nc):
+            J[i, j] = Sx[j]
+    return hr, J
+
 
 def quad_f(a, b, c, grade_pct):
     """1 + a x + (b uphill, c downhill) x^2 with x = grade / 100, floored at 0.1."""
@@ -182,6 +275,38 @@ def _beta(model, theta):
     return theta[-1] if getattr(model, "tau_hr", False) else 0.0
 
 
+def _grade_f_grad(a, b, c, grade_pct, form="quad", floor=GRADE_FLOOR):
+    """(d/da, d/db, d/dc) of grade_f, 0 where the floor holds it."""
+    g = np.asarray(grade_pct, float)
+    x = g / 100
+    t = x * x if form == "quad" else steep_term(x)
+    up = g >= 0
+    on = 1 + a * x + np.where(up, b, c) * t > floor
+    return x * on, t * (up & on), t * (~up & on)
+
+
+def _kernel_jac(model, theta, h, s, P, dP, tau_dn, cols):
+    """(J_theta, J_h) from _sensitivities: J_theta's column j is the sum of the kernel columns cols[j].
+
+    Only models with tau_hr opt in (as jac): finite differences there cost a simulation per parameter, each with
+    exponentials per step that cannot be reused. Without tau_hr, fits keep finite differences, which reproduce
+    the legacy scripts' fits; exact derivatives move the optimizer's stopping point by about 1e-5."""
+    k, tau, d, p_d, tau_w = theta[:5]
+    _, J = _sensitivities(s.dt, s.gap, s.reset, s.hr, P, dP, h, s.seg, s.n_seg, k, tau, tau_dn, d, p_d, tau_w,
+                          float(_beta(model, theta)))  # fmt: skip
+    Jt = np.zeros((len(s.t), len(cols)))
+    for j, cs in enumerate(cols):
+        for c in cs:
+            Jt[:, j] += J[:, c]
+    return Jt, J[:, N_CORE + dP.shape[1] :]
+
+
+def _run_cols(n_effort, tau_hr):
+    """Kernel columns of run_gap's theta: tau acts both ways, then the effort parameters, then beta_tau."""
+    core = [(J_K,), (J_TAU, J_TAU_DN), (J_D,), (J_PD,), (J_TW,)]
+    return core + [(N_CORE + j,) for j in range(n_effort)] + ([(J_BETA,)] if tau_hr else [])
+
+
 class RunGapModel(HRModel):
     """Runs: P = v * f(g) with f the grade factor (a, b, c) of grade_form (grade_f), or a fixed curve f(grade_pct)
     when given (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d
@@ -213,6 +338,7 @@ class RunGapModel(HRModel):
             p += [Param("a", 3.0, -50.0, 50.0), Param("b", 12.0, -200.0, 200.0), Param("c", 12.0, -200.0, 200.0)]
         if self.tau_hr:
             p.append(beta_tau_param())
+            self.jac = self._jac  # see _kernel_jac
         self.params = tuple(p)
 
     def grade_factor(self, theta, grade_pct):
@@ -226,6 +352,15 @@ class RunGapModel(HRModel):
         k, tau, d, p_d, tau_w = theta[:5]
         P = s.channels["v"] * self.grade_factor(theta, s.channels["g"])
         return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, beta_tau=_beta(self, theta))[0]
+
+    def _jac(self, theta, h, s):
+        v, g = s.channels["v"], s.channels["g"]
+        P = v * self.grade_factor(theta, g)
+        if self.curve is None:
+            dP = np.column_stack([v * df for df in _grade_f_grad(*theta[5:8], g, self.grade_form)])
+        else:
+            dP = np.zeros((len(v), 0))
+        return _kernel_jac(self, theta, h, s, P, dP, theta[1], _run_cols(dP.shape[1], self.tau_hr))
 
     def derived(self, theta, h_typ):
         """Steady-state HR at 10:00 and 8:00/mi GAP, their difference, the fraction of it on the fast timescale,
@@ -272,6 +407,8 @@ class RunGapSurfacesModel(HRModel):
         curve = (Param("a_t", 3.0, -50.0, 50.0), Param("b_t", 12.0, -200.0, 200.0), Param("c_t", 12.0, -200.0, 200.0))
         scale = (Param("s_t", 1.0, 0.5, 2.0),) if self.trail_scale else ()
         self.params = RunGapModel().params + curve + scale + ((beta_tau_param(),) if self.tau_hr else ())
+        if self.tau_hr:
+            self.jac = self._jac  # see _kernel_jac
 
     def grade_factor(self, theta, grade_pct, surface="road"):
         if surface not in self.CURVE:
@@ -292,6 +429,18 @@ class RunGapSurfacesModel(HRModel):
         f = np.where(s.channels["trail"] > 0.5, trail, self.grade_factor(theta, g))
         P = s.channels["v"] * f
         return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, beta_tau=_beta(self, theta))[0]
+
+    def _jac(self, theta, h, s):
+        v, g = s.channels["v"], s.channels["g"]
+        on = s.channels["trail"] > 0.5
+        s_t = self.scale(theta, "trail")
+        f_t = self.grade_factor(theta, g, "trail")
+        P = v * np.where(on, s_t * f_t, self.grade_factor(theta, g))
+        road = [v * ~on * df for df in _grade_f_grad(*theta[5:8], g, self.grade_form)]
+        trail = [v * on * s_t * df for df in _grade_f_grad(*theta[8:11], g, self.grade_form)]
+        scale = [v * on * f_t] if self.trail_scale else []
+        dP = np.column_stack(road + trail + scale)
+        return _kernel_jac(self, theta, h, s, P, dP, theta[1], _run_cols(dP.shape[1], self.tau_hr))
 
     def absent(self, sessions):
         """{name: x0} of the parameters only a surface none of the sessions is on determines (its curve, and s_t
@@ -348,6 +497,7 @@ class RidePowerModel(HRModel):
         self.options = dict(cad_form=cad_form, threshold=threshold, slow_fall=slow_fall)
         if self.tau_hr:  # off: as fits made before the option
             self.options["tau_hr"] = True
+            self.jac = self._jac  # see _kernel_jac
         self.cad_form = cad_form or "linear"  # with c_cad held at 0 the linear term is exactly zero
         self.params = (
             Param("k", 15.0, 0.0, 100.0),
@@ -368,6 +518,18 @@ class RidePowerModel(HRModel):
         tau_dn = theta[7] if self.options["slow_fall"] else tau
         P = self.power(theta, s)
         return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, tau_dn, beta_tau=_beta(self, theta))[0]
+
+    def _jac(self, theta, h, s):
+        cad = s.channels["cad"]
+        x = np.where(cad > 0, cad - CAD_REF, 0.0)
+        if self.cad_form == "cubic":
+            dP = np.column_stack([CAD_REF / 3 * ((x / CAD_REF + 1) ** 3 - 1) * (cad > 0), np.zeros(len(x))])
+        else:
+            dP = np.column_stack([x, x**2 if self.cad_form == "quad" else np.zeros(len(x))])
+        slow = self.options["slow_fall"]
+        cols = [(J_K,), (J_TAU,) if slow else (J_TAU, J_TAU_DN), (J_D,), (J_PD,), (J_TW,), (N_CORE,), (N_CORE + 1,)]
+        cols.append((J_TAU_DN,) if slow else (J_BETA,) if self.tau_hr else ())
+        return _kernel_jac(self, theta, h, s, self.power(theta, s), dP / 100.0, theta[7] if slow else theta[1], cols)
 
     def derived(self, theta, h_typ):
         """Steady-state HR at 150, 200 and 250 W (cadence at CAD_REF), the 200-250 W rise, and the fraction of
