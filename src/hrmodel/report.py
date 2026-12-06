@@ -52,6 +52,9 @@ MEANING["run_gap_surfaces"] = {
     **MEANING["run_gap"],
     **{k: MEANING["run_gap"][k].replace("grade curve", "road grade curve") for k in ("a", "b", "c")},
     **{f"{k}_t": MEANING["run_gap"][k].replace("grade curve", "trail grade curve") for k in ("a", "b", "c")},
+    "s_t": "x road; trail effort at flat, P = s_t v f_t(g) on trail (1: as road). Road-equivalent effort of trail "
+    "running is s_t x its trail GAP effort; s_t is the multiplicative part of trail's difference, trail_offset the "
+    "additive part",
 }
 
 

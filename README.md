@@ -24,6 +24,16 @@ baseline), not fitted. On 135 of the author's runs, with 5 fewer parameters
 than separate road and trail fits, its held-out error was 5.26 bpm RMS on trail
 (trail-only fit 5.32) and 3.24 on road (road-only fit 3.28).
 
+With `--trail-scale` the joint fit also has s_t, trail's effort at flat
+relative to road: trail effort is P = s_t * v * f_t(grade), with f_t still 1 on
+the flat. s_t = 1 means trail costs the same as road per unit of
+grade-adjusted speed. The road-equivalent effort of trail running is s_t times
+its trail GAP effort: s_t is the multiplicative part of trail's difference, the
+trail offset the additive part. The grade curves, and so GAP, stay grade-only.
+On the author's 135 chest-strap runs it came out at 0.96 (95 % from 0.84 to
+1.13), consistent with 1, and held-out error did not improve: +0.00 bpm RMS on
+road and +0.02 on trail against the joint fit without it.
+
 On rides, HR falls with its own time constant tau_dn. On 18 rides of the
 author's it came out at 84 ± 6 s against 58 ± 6 s for tau, and held-out error
 fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
@@ -71,6 +81,7 @@ Runs without altitude are skipped.
 | `--grade-half-m M` | Grade is the altitude slope over ±M meters (default 20; runs) |
 | `--speed watch` | Speed from the watch's recorded speed, which lags grade by a few seconds, instead of from distance over ±2 s (runs) |
 | `--no-slow` | Switches off the slow stage |
+| `--trail-scale` | Fits s_t, trail's effort at flat relative to road (`--surface joint`) |
 | `--cad-form quad\|cubic\|none` | Cadence term shape (rides) |
 | `--threshold` | Fits p_d (rides) |
 | `--no-slow-fall` | One tau for falling HR as for rising, instead of fitting tau_dn (rides) |
@@ -102,7 +113,8 @@ Runs without altitude are skipped.
   surface's runs.
 
 A joint fit's derived quantities are given per surface at that surface's typical baseline (trail's end in
-`_trail`), with `h_typ_road`, `h_typ_trail` and `trail_offset`. The summary adds the held-out error by surface.
+`_trail`), with `h_typ_road`, `h_typ_trail` and `trail_offset`; with `--trail-scale`, trail's steady-state HR
+includes s_t. The summary adds the held-out error by surface.
 
 Decoded FIT files are cached in `~/.cache/hrmodel/decode` (`--cache`).
 
@@ -111,7 +123,7 @@ Decoded FIT files are cached in `~/.cache/hrmodel/decode` (`--cache`).
 The engine is importable on its own:
 - `hrmodel.sessions`: loading, cleaning and selecting activities.
 - `hrmodel.models`: the model contract plus `RunGapModel`, `RunGapSurfacesModel` (joint road + trail; reads a
-  session channel `trail`, 1 on trail and 0 on road) and `RidePowerModel`.
+  session channel `trail`, 1 on trail and 0 on road; `trail_scale=True` adds s_t) and `RidePowerModel`.
 - `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
   baseline too), cross-validation, rolling fits and grade-curve tables.
 

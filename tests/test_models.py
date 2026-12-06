@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 import pytest
 from numba import njit
@@ -168,6 +170,54 @@ def test_joint_model_holds_the_curve_of_an_absent_surface():
     assert j.absent([t]) == {"a": 3.0, "b": 12.0, "c": 12.0} and j.absent([s, t]) == {}
 
 
+def test_trail_scale_option():
+    """Off (the default), the joint model is the one fits were made with before the option: its parameters, no
+    options, so an old fit's stored options rebuild it. On, s_t comes last."""
+    off, on = RunGapSurfacesModel(), RunGapSurfacesModel(trail_scale=True)
+    assert off.names == (*RunGapModel().names, "a_t", "b_t", "c_t") and off.options == {}
+    assert on.names == (*off.names, "s_t") and on.options == {"trail_scale": True}
+    assert off.version == on.version == 1
+    assert RunGapSurfacesModel(**off.options).names == off.names
+    assert RunGapSurfacesModel(**on.options).names == on.names
+
+
+def with_speed(s, factor):
+    out = copy.copy(s)
+    out.channels = {**s.channels, "v": s.channels["v"] * factor}
+    return out
+
+
+def test_trail_scale_scales_trail_effort_only():
+    """On trail, P = s_t v f_t(g): run_gap on the trail curve at s_t times the speed. Road ignores s_t, and at
+    s_t = 1 trail is bit for bit the model without it."""
+    s, _ = mixed_session(seed=1)
+    j, m = RunGapSurfacesModel(trail_scale=True), RunGapModel()
+    h = np.full(len(s.t), 95.0)
+    theta = np.r_[JOINT_THETA, 1.15]
+    s.channels["trail"] = np.zeros(len(s.t))
+    assert np.array_equal(j.predict(theta, h, s), m.predict(RUN_THETA, h, s))
+    s.channels["trail"] = np.ones(len(s.t))
+    want = m.predict(np.r_[RUN_THETA[:5], JOINT_THETA[8:]], h, with_speed(s, 1.15))
+    assert np.allclose(j.predict(theta, h, s), want, rtol=0, atol=1e-9)
+    assert np.array_equal(j.predict(np.r_[JOINT_THETA, 1.0], h, s), RunGapSurfacesModel().predict(JOINT_THETA, h, s))
+    assert j.grade_factor(theta, 0.0, "trail") == 1.0  # the curves stay grade-only
+
+
+def test_trail_scale_steady_state():
+    """Flat trail at 10:00/mi settles where derived says, s_t included; road's derived quantities ignore s_t,
+    and the f values stay the grade curve's."""
+    j = RunGapSurfacesModel(trail_scale=True)
+    theta = np.r_[JOINT_THETA, 1.15]
+    n = 20000
+    s = planned({"v": np.full(n, 1609.344 / 600), "g": np.zeros(n), "trail": np.ones(n)}, n=n)
+    d = j.derived(theta, 104.0, "trail")
+    assert j.predict(theta, np.full(n, 104.0), s)[-1] == pytest.approx(d["HR_10"], abs=1e-6)
+    assert d["HR_10"] > RunGapSurfacesModel().derived(JOINT_THETA, 104.0, "trail")["HR_10"] + 1.0
+    assert j.derived(theta, 100.0) == RunGapModel().derived(RUN_THETA, 100.0)
+    assert d["f_up10"] == j.grade_factor(theta, 10.0, "trail")
+    assert j.absent([planned({"v": np.ones(10), "g": np.zeros(10), "trail": np.zeros(10)}, n=10)])["s_t"] == 1.0
+
+
 def test_long_steps_match_substeps():
     """HR_eq is constant over a step, so 20 s steps with effort alternating up and down agree with 200 substeps
     each, the time constant picked afresh in every substep."""
@@ -236,8 +286,8 @@ def test_ride_options_set_free_parameters():
 
 @pytest.mark.parametrize(
     "model",
-    [RunGapModel(), RunGapSurfacesModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True),
-     RidePowerModel(slow_fall=False)],
+    [RunGapModel(), RunGapSurfacesModel(), RunGapSurfacesModel(trail_scale=True), RidePowerModel(),
+     RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False)],
 )
 def test_check_model_passes_builtins(model):
     assert check_model(model) == []

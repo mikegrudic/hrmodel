@@ -4,11 +4,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_fit import JOINT, RUN, TRUE_SLOW, synth_joint, synth_runs
+from test_fit import JOINT, JOINT_S, RUN, TRUE_SLOW, synth_joint, synth_runs, synth_scaled
 
 from hrmodel import report
 from hrmodel.cli import main, parse
-from hrmodel.fit import bootstrap, fit, grade_curve_table
+from hrmodel.fit import bootstrap, fit, grade_curve_table, jackknife
 
 LOCAL = Path(__file__).resolve().parent / "local"
 
@@ -71,6 +71,25 @@ def test_joint_report(tmp_path):
     assert "| trail_offset |" in md and "| HR_10_trail |" in md and "(trail curve, trail baseline)" in md
 
 
+def test_joint_report_with_trail_scale(tmp_path):
+    """s_t is reported with its meaning, and trail's steady-state HR includes it."""
+    sessions, _, groups = synth_scaled(4, 4, 5, 1.1)
+    f = fit(JOINT_S, sessions, fix=TRUE_SLOW)
+    f.ensemble = jackknife(f, groups=groups)
+    q = report.quantities(JOINT_S, f)
+    h = f.ensemble.h_typ_by_hat["trail"]
+    assert q["HR_10_trail"][0] == pytest.approx(JOINT_S.derived(f.theta, h, "trail")["HR_10"])
+    assert q["HR_10_trail"][0] != pytest.approx(JOINT.derived(f.theta[:-1], h, "trail")["HR_10"])
+    report.write_markdown(tmp_path / "j.md", JOINT_S, f, q, dict(title="t", facts={}))
+    md = (tmp_path / "j.md").read_text()
+    assert "| s_t |" in md and "Road-equivalent effort of trail running is s_t x" in md
+
+
+def test_trail_scale_needs_joint(tmp_path):
+    with pytest.raises(SystemExit, match="--surface joint"):
+        main(["run", "--data", str(tmp_path), "--trail-scale", "--out", str(tmp_path / "x")])
+
+
 def test_window_options_are_exclusive():
     with pytest.raises(SystemExit):
         parse(["run", "--data", "x", "--window", "30", "--exp", "10"])
@@ -97,14 +116,16 @@ def test_cli_end_to_end(kind, tmp_path):
 
 
 @pytest.mark.local
-def test_cli_joint_on_road_runs(tmp_path):
-    """The private runs are all road: the trail curve is held and only the road curve is written."""
+@pytest.mark.parametrize("scale", [False, True])
+def test_cli_joint_on_road_runs(tmp_path, scale):
+    """The private runs are all road: the trail curve (and s_t) is held and only the road curve is written."""
     data = LOCAL / "model_fit"
     if not data.exists():
         pytest.skip("model_fit/ not present; see tests/tools/make_model_goldens.py")
     out = tmp_path / "joint"
     main(["run", "--surface", "joint", "--data", str(data), "--until", "2026-12-01", "--boot", "5", "--workers", "1",
-          "--cache", str(tmp_path / "cache"), "--out", str(out)])  # fmt: skip
+          "--cache", str(tmp_path / "cache"), "--out", str(out)] + ["--trail-scale"] * scale)  # fmt: skip
     md = Path(f"{out}.md").read_text()
     assert "| a_t | 3 | held |" in md and "| HR_10 |" in md and "Held-out HR error by surface: road" in md
+    assert ("| s_t | 1 | held |" in md) == scale
     assert Path(f"{out}_road_gapcurve.dat").exists() and not Path(f"{out}_trail_gapcurve.dat").exists()

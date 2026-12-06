@@ -1,6 +1,7 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
-    hrmodel run  --data runs  [--surface road|trail|both|joint] [--window 91 | --exp 30] [--until 2026-12-01]
+    hrmodel run  --data runs  [--surface road|trail|both|joint [--trail-scale]] [--window 91 | --exp 30]
+                 [--until 2026-12-01]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
                  [--no-slow-fall]
 
@@ -63,6 +64,8 @@ def parse(argv=None):
                            help=f"grade is the altitude slope over +-M meters (default {GRADE_HALF_M:g})")
             p.add_argument("--speed", choices=SPEEDS, default="distance",
                            help=f"distance (default): distance over +-{SPEED_HALF_S:g} s; watch: the recorded speed, which lags grade")
+            p.add_argument("--trail-scale", action="store_true",
+                           help="with --surface joint: fit s_t, trail's effort at flat relative to road (P = s_t v f_t(g))")
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
             p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")
@@ -88,6 +91,8 @@ def _select(args, until, since):
 
 def main(argv=None):
     args = parse(argv)
+    if args.kind == "run" and args.trail_scale and args.surface != "joint":
+        sys.exit("--trail-scale needs --surface joint")
     until = args.until or datetime.now(UTC)
     if args.exp:
         kernel, bw, span = "exp", args.exp, EXP_CUT * args.exp
@@ -119,7 +124,7 @@ def main(argv=None):
         groups = ["road" if s.sub_sport in ROAD else "trail" for s in sessions]
         for s, g in zip(sessions, groups):
             s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
-        model = RunGapSurfacesModel()
+        model = RunGapSurfacesModel(trail_scale=args.trail_scale)
     elif args.kind == "run":
         model = RunGapModel()
     else:
@@ -158,6 +163,7 @@ def main(argv=None):
             "Loss": "soft-L1, 4 bpm scale" if args.robust else "least squares",
             **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on",
+            **({"Trail effort factor": "s_t fitted: trail effort P = s_t v f_t(g)"} if joint and args.trail_scale else {}),
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",
             **({"Held-out HR error by surface": f"{cv_by} bpm RMS"} if cv_by else {}),
         },
