@@ -292,6 +292,46 @@ def test_joint_model_holds_the_curve_of_an_absent_surface():
     assert j.absent([t]) == {"a": 3.0, "b": 12.0, "c": 12.0} and j.absent([s, t]) == {}
 
 
+def test_trail_delta_adds_to_the_baseline_on_trail_samples():
+    """delta_t is HR_eq's baseline raised on trail samples, bit for bit; the option is recorded with the model, which
+    without it is the model fits made before it used."""
+    s, _ = mixed_session(seed=2)
+    s.channels["trail"] = (np.sin(s.t / 250) > 0).astype(float)
+    plain, j = RunGapSurfacesModel(tau_hr=True), RunGapSurfacesModel(tau_hr=True, trail_delta=True)
+    assert j.names == (*plain.names[:-1], "delta_t", "beta_tau") and j.options == {"tau_hr": True, "trail_delta": True}
+    assert "delta_t" not in RunGapSurfacesModel().names and RunGapSurfacesModel().options == {}
+    theta = np.r_[JOINT_THETA, 6.0, 0.2]
+    h = np.full(len(s.t), 97.0)
+    want = plain.predict(np.r_[JOINT_THETA, 0.2], h + 6.0 * s.channels["trail"], s)
+    assert np.array_equal(j.predict(theta, h, s), want)
+    assert np.array_equal(j.predict(np.r_[JOINT_THETA, 0.0, 0.2], h, s), plain.predict(np.r_[JOINT_THETA, 0.2], h, s))
+
+
+def test_trail_derived_quantities_include_delta():
+    j, plain = RunGapSurfacesModel(trail_delta=True), RunGapSurfacesModel()
+    theta = np.r_[JOINT_THETA, 6.0]
+    assert j.derived(theta, 100.0) == plain.derived(JOINT_THETA, 100.0)
+    assert j.derived(theta, 100.0, "trail") == plain.derived(JOINT_THETA, 106.0, "trail")
+    d = j.surface_derived(theta, 100.0, 101.5)
+    assert d["trail_offset"] == 1.5  # what trail runs' baselines add beyond delta_t
+    assert d["HR_10_trail"] - d["HR_10"] == pytest.approx(7.5)
+
+
+def test_absent_reads_every_sample():
+    """A run that starts on road and goes on trail is on both surfaces: neither curve is held, nor delta_t. delta_t
+    is held at 0 when no session has both, however many have each."""
+    n = 10
+    flat = {"v": np.full(n, 3.0), "g": np.zeros(n)}
+    road = planned({**flat, "trail": np.zeros(n)}, n=n)
+    trail = planned({**flat, "trail": np.ones(n)}, n=n)
+    both = planned({**flat, "trail": (np.arange(n) >= 3).astype(float)}, n=n)
+    j, plain = RunGapSurfacesModel(trail_delta=True), RunGapSurfacesModel()
+    assert plain.absent([both]) == {} and j.absent([both]) == {} and j.absent([road, both]) == {}
+    assert j.absent([road, trail]) == {"delta_t": 0.0} and plain.absent([road, trail]) == {}
+    assert j.absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0, "delta_t": 0.0}
+    assert j.absent([trail]) == {"a": 3.0, "b": 12.0, "c": 12.0, "delta_t": 0.0}
+
+
 def test_joint_model_has_no_trail_scale():
     """The trail effort factor s_t was dropped. The options are keyword-only, so a positional trail_scale cannot turn
     into another option."""
@@ -400,6 +440,8 @@ JAC_THETA = {"run": RUN_THETA, "joint": JOINT_THETA, "ride": np.r_[RIDE_THETA[:3
 JAC_MODELS = [
     *[(RunGapModel(tau_hr=th, grade_form=f), "run") for th in (False, True) for f in GRADE_FORMS],
     *[(RunGapSurfacesModel(tau_hr=th, grade_form=f), "joint") for th in (False, True) for f in GRADE_FORMS],
+    *[(RunGapSurfacesModel(tau_hr=th, grade_form=f, trail_delta=True), "joint") for th in (False, True)
+      for f in GRADE_FORMS],
     *[(RunGapModel(curve=_steady_curve, tau_hr=th), "run") for th in (False, True)],
     *[(RidePowerModel(cad, **o), "ride")
       for cad in (*CAD_FORMS, None) for o in ({"threshold": True}, {"slow_fall": False}, {"tau_hr": True})],
@@ -423,7 +465,7 @@ def test_exact_jacobian_matches_finite_differences(model, kind):
     """The sensitivities propagated along the recursion against central differences of predict, every
     parameter and segment baseline; tau_hr models also pass check_model's own test of jac."""
     s = jac_session()
-    extra = {"beta_tau": 0.25}
+    extra = {"beta_tau": 0.25, "delta_t": 4.0}
     theta = np.array([extra[n] if n in extra else JAC_THETA[kind][i] for i, n in enumerate(model.names)])
     h = 95.0 + 5.0 * s.seg
     Jt, Jh = model._jac(theta, h, s)

@@ -8,7 +8,7 @@ Both built-ins share one dynamics:
 with h a per-session (or per-segment) baseline and P the effort: grade-adjusted speed for runs, power plus a
 cadence term for rides. W is a slow stage that makes HR creep up through a sustained effort and linger after it.
 Falling HR has its own time constant tau_dn in the ride model; in the run model tau_dn = tau. The joint road +
-trail run model gives each surface its own grade curve.
+trail run model gives each surface its own grade curve and, optionally, trail an offset delta_t added to HR_eq.
 
 With the option tau_hr, the fast time constant depends on HR instead: tau * exp(beta_tau (HR - 145) / 10) both ways,
 tau being its value at 145 bpm. beta_tau is the last parameter, and a ride model with it has no tau_dn.
@@ -427,25 +427,34 @@ def _gap_derived(theta, h_typ, grade_factor):
 
 
 class RunGapSurfacesModel(HRModel):
-    """Road and trail runs in one fit: run_gap's dynamics and parameters, its grade curve (a, b, c) on road and a
-    second one (a_t, b_t, c_t) on trail. The session channel "trail" is 1 on trail and 0 on road. Baselines stay
-    per session, so trail's higher baselines are reported (surface_derived), not fitted. tau_hr and grade_form
-    (both curves) as in run_gap."""
+    """Road and trail in one fit: run_gap's dynamics and parameters, its grade curve (a, b, c) on road and a second
+    one (a_t, b_t, c_t) on trail. The channel "trail" is 1 on trail samples and 0 on road ones, per sample, so a run
+    may switch between them. Baselines stay per session, so trail runs' higher baselines are reported
+    (surface_derived), not fitted.
+
+    With trail_delta, HR_eq gains delta_t (bpm) on trail samples: the offset of trail over road at the same
+    grade-adjusted effort, fitted from the runs that switch surface, the only ones that separate it from a day's
+    baseline. Without such a run no data determine it, and absent() holds it at 0. tau_hr and grade_form (both
+    curves) as in run_gap."""
 
     name = "run_gap_surfaces"
     version = 1
     channels = ("v", "g", "trail")
     CURVE = {"road": 5, "trail": 8}  # index of each surface's a in theta
+    DELTA = 11  # index of delta_t, with trail_delta
 
-    def __init__(self, *, tau_hr=False, grade_form="quad"):
-        self.tau_hr = bool(tau_hr)
+    def __init__(self, *, tau_hr=False, grade_form="quad", trail_delta=False):
+        self.tau_hr, self.trail_delta = bool(tau_hr), bool(trail_delta)
         self.grade_form = _check_form(grade_form)
         # each option off: as fits made before it
         self.options = {"tau_hr": True} if self.tau_hr else {}
         if grade_form != "quad":
             self.options["grade_form"] = grade_form
+        if self.trail_delta:
+            self.options["trail_delta"] = True
         curve = (Param("a_t", 3.0, -50.0, 50.0), Param("b_t", 12.0, -200.0, 200.0), Param("c_t", 12.0, -200.0, 200.0))
-        self.params = RunGapModel().params + curve + ((beta_tau_param(),) if self.tau_hr else ())
+        delta = (Param("delta_t", 0.0, -30.0, 30.0),) if self.trail_delta else ()
+        self.params = RunGapModel().params + curve + delta + ((beta_tau_param(),) if self.tau_hr else ())
         if self.tau_hr:
             self.jac = self._jac  # see _kernel_jac
 
@@ -457,11 +466,18 @@ class RunGapSurfacesModel(HRModel):
             return quad_f(theta[j], theta[j + 1], theta[j + 2], grade_pct)
         return grade_f(theta[j], theta[j + 1], theta[j + 2], grade_pct, self.grade_form)
 
+    def delta(self, theta, surface="trail"):
+        """What HR_eq gains on a surface: delta_t on trail with trail_delta, else 0."""
+        return float(theta[self.DELTA]) if self.trail_delta and surface == "trail" else 0.0
+
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
         g = s.channels["g"]
-        f = np.where(s.channels["trail"] > 0.5, self.grade_factor(theta, g, "trail"), self.grade_factor(theta, g))
+        on = s.channels["trail"] > 0.5
+        f = np.where(on, self.grade_factor(theta, g, "trail"), self.grade_factor(theta, g))
         P = s.channels["v"] * f
+        if self.trail_delta:
+            h = h + self.delta(theta) * on
         return simulate(s.dt, s.gap, s.reset, s.hr, P, h, k, tau, d, p_d, tau_w, beta_tau=_beta(self, theta))[0]
 
     def _jac(self, theta, h, s):
@@ -471,22 +487,38 @@ class RunGapSurfacesModel(HRModel):
         road = [v * ~on * df for df in _grade_f_grad(*theta[5:8], g, self.grade_form)]
         trail = [v * on * df for df in _grade_f_grad(*theta[8:11], g, self.grade_form)]
         dP = np.column_stack(road + trail)
-        return _kernel_jac(self, theta, h, s, P, dP, theta[1], _run_cols(dP.shape[1], self.tau_hr))
+        dH = None
+        if self.trail_delta:
+            h = h + self.delta(theta) * on
+            dH = on.astype(float)[:, None]
+        cols = _run_cols(dP.shape[1], self.tau_hr, n_base=int(self.trail_delta))
+        return _kernel_jac(self, theta, h, s, P, dP, theta[1], cols, dH)
 
     def absent(self, sessions):
-        """{name: x0} of the parameters only a surface none of the sessions is on determines (its curve): no data
-        determine them, so a fit should hold them (fit's fix)."""
-        on = {"trail" if s.channels["trail"][0] > 0.5 else "road" for s in sessions}
+        """{name: value} of the parameters no data in the sessions determine, to be held there (fit's fix): a
+        surface's curve when no sample is on it, at its start; delta_t at 0 when no session has samples on both."""
+        on, both = set(), False
+        for s in sessions:
+            tr = np.asarray(s.channels["trail"]) > 0.5
+            has = {"trail"} if tr.any() else set()
+            has |= {"road"} if not tr.all() else set()
+            on |= has
+            both |= len(has) == 2
         own = {"road": self.params[5:8], "trail": self.params[8:11]}
-        return {p.name: p.x0 for surface, ps in own.items() if surface not in on for p in ps}
+        out = {p.name: p.x0 for surface, ps in own.items() if surface not in on for p in ps}
+        if self.trail_delta and not both:
+            out["delta_t"] = 0.0
+        return out
 
     def derived(self, theta, h_typ, surface="road"):
-        """run_gap's derived quantities with this surface's grade curve, at baseline h_typ."""
-        return _gap_derived(theta, h_typ, lambda g: self.grade_factor(theta, g, surface))
+        """run_gap's derived quantities with this surface's grade curve, at baseline h_typ; on trail, delta_t
+        included."""
+        return _gap_derived(theta, h_typ + self.delta(theta, surface), lambda g: self.grade_factor(theta, g, surface))
 
     def surface_derived(self, theta, h_road, h_trail):
         """derived on each surface at its own typical baseline (trail's keys end in _trail), and the trail offset
-        h_trail - h_road."""
+        h_trail - h_road: with trail_delta, the part of trail runs' difference beyond delta_t, which sits in their
+        baselines."""
         trail = {f"{k}_trail": v for k, v in self.derived(theta, h_trail, "trail").items()}
         return {**self.derived(theta, h_road), **trail, "trail_offset": h_trail - h_road}
 

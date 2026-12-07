@@ -741,7 +741,8 @@ def grade_curve_table(
     (v > min_speed m/s, weighted by w) within +-window_pct. Returns grade_pct, f (best fit), f_sd (sd over draws),
     minutes (the same moving time, in the 1 % bin centered on each grade) and draws (K, rows). The support test
     pools +-window_pct so that a sparse 1 % bin inside well-covered grades does not cut the block; minutes is
-    per bin, for display. surface: the curve of a model with one per surface (pass that surface's sessions)."""
+    per bin, for display. surface: the curve of a model with one per surface; only the samples on that surface count
+    (by the sessions' "trail" channel, where they have one)."""
     if not hasattr(model, "grade_factor"):
         raise ValueError(f"model {model.name} has no grade_factor")
 
@@ -752,6 +753,8 @@ def grade_curve_table(
     G, T = [], []
     for s, ws in zip(sessions, w):
         moving = s.channels["v"] > min_speed
+        if surface is not None and "trail" in s.channels:
+            moving &= (s.channels["trail"] > 0.5) == (surface == "trail")
         G.append(s.channels["g"][moving])
         T.append(np.where(s.dt > 0, s.dt, 0.0)[moving] * ws)
     G, T = np.concatenate(G), np.concatenate(T)

@@ -43,7 +43,7 @@ DERIVED = {
     "f_dn10": "grade factor at -10 %",
     "h_typ_road": "bpm; typical baseline of the road sessions",
     "h_typ_trail": "bpm; typical baseline of the trail sessions",
-    "trail_offset": "bpm; h_typ_trail - h_typ_road",
+    "trail_offset": "bpm; h_typ_trail - h_typ_road (with delta_t, what trail runs' baselines add beyond it)",
     "HR_150": f"bpm; steady-state HR at 150 W, {CAD_REF:.0f} rpm",
     "HR_200": f"bpm; steady-state HR at 200 W, {CAD_REF:.0f} rpm",
     "HR_250": f"bpm; steady-state HR at 250 W, {CAD_REF:.0f} rpm",
@@ -67,6 +67,7 @@ MEANING["run_gap_surfaces"] = {
     **MEANING["run_gap"],
     **{k: MEANING["run_gap"][k].replace("grade curve", "road grade curve") for k in ("a", "b", "c")},
     **{f"{k}_t": MEANING["run_gap"][k].replace("grade curve", "trail grade curve") for k in ("a", "b", "c")},
+    "delta_t": "bpm; added to HR_eq on trail samples (option trail_delta): trail over road at the same effort",
 }
 
 

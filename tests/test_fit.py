@@ -690,6 +690,55 @@ def test_grade_curve_table_per_surface(joint):
     assert np.allclose(road["f"], JOINT.grade_factor(f.theta, road["grade_pct"]))
 
 
+JOINT_D = RunGapSurfacesModel(trail_delta=True)
+
+
+def synth_mixed(n_road, n_trail, n_mixed, seed, delta=6.0, offset=2.0):
+    """synth_joint's runs under TRUE_J with delta_t = ``delta``, the last n_mixed switching between road and trail
+    every 10 minutes; trail and mixed runs' baselines ``offset`` higher. Returns (sessions, true baselines)."""
+    ss, hs = synth_runs(n_road + n_trail + n_mixed, seed)
+    rng = np.random.default_rng(seed + 200)
+    theta = np.r_[TRUE_J, delta]
+    for i, s in enumerate(ss):
+        kind = "road" if i < n_road else "trail" if i < n_road + n_trail else "mixed"
+        tr = {"road": np.zeros(len(s.t)), "trail": np.ones(len(s.t))}.get(kind)
+        s.channels["trail"] = ((s.t // 600) % 2 == 1).astype(float) if tr is None else tr
+        hs[i] += 0.0 if kind == "road" else offset
+        gone = np.isnan(s.hr)
+        s.hr = JOINT_D.predict(theta, np.full(len(s.t), hs[i]), s) + 0.5 * rng.standard_normal(len(s.t))
+        s.hr[gone] = np.nan
+    return ss, hs
+
+
+def test_trail_delta_is_recovered_from_runs_that_switch_surface():
+    ss, hs = synth_mixed(3, 3, 4, 0)
+    f = fit(JOINT_D, ss, fix={**TRUE_SLOW, **JOINT_D.absent(ss)})
+    assert "delta_t" in f.free
+    th = dict(zip(f.names, f.theta))
+    assert th["delta_t"] == pytest.approx(6.0, abs=0.3)
+    assert np.allclose(np.concatenate(f.h), hs, atol=0.4)  # the baselines keep the day-level offset alone
+
+
+def test_trail_delta_is_held_at_zero_without_a_run_on_both_surfaces():
+    ss, _ = synth_mixed(4, 4, 0, 1)
+    held = JOINT_D.absent(ss)
+    assert held == {"delta_t": 0.0}
+    f = fit(JOINT_D, ss, fix={**TRUE_SLOW, **held})
+    assert "delta_t" not in f.free and f.theta[JOINT_D.names.index("delta_t")] == 0.0
+    g = fit(JOINT, ss, fix=TRUE_SLOW)  # the model without the option, as fits made before it
+    assert np.allclose(f.theta[:11], g.theta, rtol=1e-4)
+
+
+def test_grade_curve_table_counts_each_surface_by_sample():
+    """A run that switches surface lends each table its own stretches."""
+    ss, _ = synth_mixed(0, 0, 3, 2)
+    f = fit(JOINT_D, ss, fix=TRUE_SLOW)
+    ens = jackknife(f, n_draws=20)
+    mins = {g: grade_curve_table(JOINT_D, ens, ss, min_minutes=1.0, surface=g)["minutes"].sum() for g in ("road", "trail")}
+    on = np.concatenate([s.channels["trail"][s.channels["v"] > 1.0] for s in ss])
+    assert mins["trail"] == pytest.approx(on.sum() / 60, rel=0.02) and mins["road"] == pytest.approx((1 - on).sum() / 60, rel=0.02)
+
+
 # --- against the legacy scripts (private data) --------------------------------------------------------------
 
 
