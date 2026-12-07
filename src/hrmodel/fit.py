@@ -8,6 +8,7 @@ multiplies the session's loss, so integer weights equal duplicated sessions and 
 import itertools
 import json
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -329,7 +330,18 @@ def _jsonable(o):
 
 
 def fit(
-    model, sessions, w=None, *, robust=False, f_scale=4.0, stride=5, fix=None, start=None, multistart=True, workers=1
+    model,
+    sessions,
+    w=None,
+    *,
+    robust=False,
+    f_scale=4.0,
+    stride=5,
+    fix=None,
+    start=None,
+    multistart=True,
+    workers=1,
+    executor=None,
 ):
     """Least squares (TRF, bounds, x_scale="jac", block-sparse finite differences or the model's jac) over the
     sessions with positive weight.
@@ -337,11 +349,16 @@ def fit(
     robust: soft-L1 loss with scale f_scale (bpm). fix: {name: value} held fixed. start: {name: value}
     initial values. multistart: also start from every combination of the Param.starts of free parameters
     not named in start, keeping the lowest cost. Baselines start at model.baseline.x0. workers: processes
-    for the starts; the fit is the same with any number.
+    for the starts; the fit is the same with any number. executor: a SessionPool of these sessions to run the
+    starts on instead of a pool of the call's own (workers is then ignored).
     """
+    _check_pool(executor, sessions)
     index, prob, x0s = _prepare(model, sessions, w, robust, f_scale, stride, fix, start, multistart)
-    act = [sessions[i] for i in index]
-    (sols,) = _solve_starts(model, act, [(np.arange(len(act)), prob, x0s)], workers)
+    if executor is None:  # a pool of its own holds only the sessions with weight
+        ss, pos = [sessions[i] for i in index], np.arange(len(index))
+    else:
+        ss, pos = sessions, index
+    (sols,) = _solve_starts(model, ss, [(pos, prob, x0s)], workers, executor)
     options = dict(robust=robust, f_scale=f_scale, stride=stride, fix=prob.fix, multistart=multistart)
     return _result(prob, _lowest(sols), index, options)
 
@@ -383,17 +400,17 @@ def _lowest(sols):
     return best
 
 
-def _solve_starts(model, sessions, problems, workers):
-    """Solutions of [(positions in sessions, problem, start vectors)], as lists in the same order. With workers > 1
-    every start of every problem is a task for a process pool."""
+def _solve_starts(model, sessions, problems, workers, executor=None):
+    """Solutions of [(positions in sessions, problem, start vectors)], as lists in the same order. On executor (a
+    SessionPool of sessions), or with workers > 1 on a pool of its own, every start of every problem is a task."""
     tasks = [(idx, prob, x0) for idx, prob, x0s in problems for x0 in x0s]
-    if workers <= 1 or len(tasks) <= 1:
+    if len(tasks) <= 1 or (executor is None and workers <= 1):
         flat = [prob.solve(x0) for _, prob, x0 in tasks]
     else:
         ref = getattr(model, "source_path", model)
-        args = [(idx, p.w, p.stride, p.robust, p.f_scale, p.fix, x0) for idx, p, x0 in tasks]
-        n = min(workers, len(tasks))
-        with ProcessPoolExecutor(n, initializer=_pool_init, initargs=(ref, sessions, None, None)) as ex:
+        args = [(ref, idx, p.w, p.stride, p.robust, p.f_scale, p.fix, x0) for idx, p, x0 in tasks]
+        own = executor is None
+        with SessionPool(sessions, min(workers, len(tasks))) if own else nullcontext(executor) as ex:
             flat = list(ex.map(_pool_solve, args))
     out, k = [], 0
     for _, _, x0s in problems:
@@ -445,15 +462,18 @@ def baselines(model, theta, sessions, *, robust=False, f_scale=4.0, stride=5):
     return f.h
 
 
-def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=4.0, stride=5, fix=None, workers=1):
+def cross_validate(
+    model, sessions, w=None, *, n_folds=3, robust=False, f_scale=4.0, stride=5, fix=None, workers=1, executor=None
+):
     """Held-out errors and predictions. Fold k holds out sessions i with i % n_folds == k: everything is refit
     on the others, then only the held-out sessions' baselines. Returns (errors scored as in scored(),
     concatenated in session order; modeled HR per session). workers: processes for the folds' starts, all at
-    once; the result is the same with any number.
+    once; the result is the same with any number. executor: as for fit().
 
     A model's absent() parameters, those no session of a fold's training determines, are held at their start
     values in that fold (fix still wins). A held-out session that needs them is predicted and scored with
     those values: a trail run in a fold trained on road alone, with the default trail curve."""
+    _check_pool(executor, sessions)
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     loss = dict(robust=robust, f_scale=f_scale, stride=stride)
     folds = []
@@ -464,7 +484,7 @@ def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=
         held = model.absent([s for s, x in zip(sessions, wk) if x > 0]) if hasattr(model, "absent") else {}
         fk = {**held, **(fix or {})}
         folds.append((test, *_prepare(model, sessions, wk, robust, f_scale, stride, fk, None, True)))
-    sols = _solve_starts(model, sessions, [(index, prob, x0s) for _, index, prob, x0s in folds], workers)
+    sols = _solve_starts(model, sessions, [(index, prob, x0s) for _, index, prob, x0s in folds], workers, executor)
     preds = [None] * len(sessions)
     for (test, index, prob, _), fold_sols in zip(folds, sols):
         theta = prob.theta(_lowest(fold_sols).x)
@@ -501,31 +521,58 @@ def rolling(
 
 # --- uncertainty --------------------------------------------------------------------------------------------
 
+
+class SessionPool(ProcessPoolExecutor):
+    """Worker processes holding a list of sessions, for the executor of fit, cross_validate and bootstrap when
+    they are given that same list. Each worker starts as a fresh interpreter importing the engine, so several
+    calls on one list are quicker on one pool than on a pool each."""
+
+    def __init__(self, sessions, workers):
+        super().__init__(workers, initializer=_pool_init, initargs=(sessions,))
+        self.sessions = sessions
+
+
+def _check_pool(executor, sessions):
+    if executor is not None and getattr(executor, "sessions", None) is not sessions:
+        raise ValueError("executor must be a SessionPool of the same sessions list")
+
+
 _POOL = {}
 
 
-def _pool_init(model, sessions, w, kw, groups=None):
-    if isinstance(model, str):
-        model = load_model(model)
-    _POOL.update(model=model, sessions=sessions, w=w, kw=kw, groups=groups)
+def _pool_init(sessions):
+    _POOL.clear()
+    _POOL["sessions"] = sessions
 
 
-def _replicate(model, sessions, w, idx, kw, groups=None):
-    f = fit(model, [sessions[i] for i in idx], w[idx], **kw)
-    by = None if groups is None else typical_by(f.h, f.w, groups[idx], sorted(set(groups.tolist())))
+def _pool_model(ref):
+    """A task's model: the model itself, or a plug-in model's path, loaded once per worker."""
+    if not isinstance(ref, str):
+        return ref
+    models = _POOL.setdefault("models", {})
+    if ref not in models:
+        models[ref] = load_model(ref)
+    return models[ref]
+
+
+def _replicate(model, sessions, w, kw, groups=None, labels=None):
+    f = fit(model, sessions, w, **kw)
+    by = None if groups is None else typical_by(f.h, f.w, groups, labels)
     return f.theta, f.h_typ, by
 
 
-def _pool_replicate(idx):
-    return _replicate(_POOL["model"], _POOL["sessions"], _POOL["w"], idx, _POOL["kw"], _POOL["groups"])
+def _pool_replicate(args):
+    ref, pos, w, kw, groups, labels = args
+    return _replicate(_pool_model(ref), [_POOL["sessions"][i] for i in pos], w, kw, groups, labels)
 
 
 def _pool_solve(args):
-    idx, w, stride, robust, f_scale, fix, x0 = args
-    return _Problem(_POOL["model"], [_POOL["sessions"][i] for i in idx], w, stride, robust, f_scale, fix).solve(x0)
+    ref, idx, w, stride, robust, f_scale, fix, x0 = args
+    ss = [_POOL["sessions"][i] for i in idx]
+    return _Problem(_pool_model(ref), ss, w, stride, robust, f_scale, fix).solve(x0)
 
 
-def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, groups=None):
+def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, groups=None, executor=None):
     """Refits to the fit's sessions resampled with replacement, each keeping its weight. Each replicate starts
     from the fit's values of the parameters that have multistart values, the rest at x0. Seconds within a
     session are strongly correlated, so sessions are the independent unit.
@@ -537,8 +584,10 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, 
     sessions: the list that was passed to fit(). progress(k) is called after each replicate with the number
     done; if it returns True the remaining replicates are skipped and the ensemble holds those done so far.
     groups: a label for each of the fit's sessions (Fit.session_ids order), for each group's typical baseline
-    (Ensemble.h_typ_by; nan in a replicate that drew none of the group)."""
-    act = [sessions[i] for i in fitted.index] if fitted.index is not None else list(sessions)
+    (Ensemble.h_typ_by; nan in a replicate that drew none of the group). executor: as for fit()."""
+    _check_pool(executor, sessions)
+    index = np.arange(len(sessions)) if fitted.index is None else fitted.index
+    act = [sessions[i] for i in index]
     rng = np.random.default_rng(seed)
     N = len(act)
     draws = [rng.choice(N, N) for _ in range(n)]
@@ -546,20 +595,31 @@ def bootstrap(model, sessions, fitted, n=200, seed=0, workers=1, progress=None, 
     start = {p.name: t for p, t in zip(model.params, fitted.theta) if p.starts and p.name in fitted.free}
     kw = dict(robust=o["robust"], f_scale=o["f_scale"], stride=o["stride"], fix=o["fix"], start=start, multistart=False)
     grp = None if groups is None else np.asarray(groups)
+    labels = None if grp is None else sorted(set(grp.tolist()))
+
+    def rest(idx):  # a replicate's arguments after its sessions
+        return fitted.w[idx], kw, None if grp is None else grp[idx], labels
+
     rows = []
-    if workers > 1:
-        ref = getattr(model, "source_path", model)
-        with ProcessPoolExecutor(workers, initializer=_pool_init, initargs=(ref, act, fitted.w, kw, grp)) as ex:
-            for row in ex.map(_pool_replicate, draws):
-                rows.append(row)
-                if progress is not None and progress(len(rows)):
-                    ex.shutdown(cancel_futures=True)
-                    break
-    else:
+    if executor is None and workers <= 1:
         for idx in draws:
-            rows.append(_replicate(model, act, fitted.w, idx, kw, grp))
+            rows.append(_replicate(model, [act[i] for i in idx], *rest(idx)))
             if progress is not None and progress(len(rows)):
                 break
+    else:
+        ref = getattr(model, "source_path", model)
+        own = executor is None  # a pool of its own holds only the fit's sessions
+        ss, pos = (act, np.arange(N)) if own else (sessions, index)
+        with SessionPool(ss, workers) if own else nullcontext(executor) as ex:
+            futs = [ex.submit(_pool_replicate, (ref, pos[idx], *rest(idx))) for idx in draws]
+            try:
+                for fu in futs:
+                    rows.append(fu.result())
+                    if progress is not None and progress(len(rows)):
+                        break
+            finally:
+                for fu in futs:
+                    fu.cancel()
     by_hat = by = None
     if grp is not None:
         by_hat = typical_by(fitted.h, fitted.w, grp)

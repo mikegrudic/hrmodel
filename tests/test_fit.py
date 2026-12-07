@@ -9,6 +9,7 @@ import pytest
 from hrmodel.fit import (
     Ensemble,
     Fit,
+    SessionPool,
     baselines,
     bootstrap,
     cross_validate,
@@ -20,7 +21,7 @@ from hrmodel.fit import (
     typical_by,
     weighted_median,
 )
-from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel, RunGapSurfacesModel, quad_f
+from hrmodel.models import HRModel, Param, RidePowerModel, RunGapModel, RunGapSurfacesModel, load_model, quad_f
 from hrmodel.sessions import load_ride, load_run, make_session, split_segments
 
 LOCAL = Path(__file__).resolve().parent / "local"
@@ -253,6 +254,30 @@ def test_fit_and_cross_validate_workers_agree(data):
     m = RunGapModel(tau_hr=True, grade_form="quad_linear")
     (e1, p1), (e2, p2) = cross_validate(m, ss), cross_validate(m, ss, workers=2)
     assert np.array_equal(e1, e2) and all(np.array_equal(x, y) for x, y in zip(p1, p2))
+
+
+def test_one_session_pool_for_several_calls(data, tmp_path):
+    """fit, cross_validate (a built-in and a plug-in model) and bootstrap on one SessionPool give the serial
+    results bit for bit; a bootstrap stopped early leaves the pool usable; a pool of another list is refused."""
+    ss = data[0][:4]
+    w = np.array([1.0, 0.0, 2.0, 1.0])  # the fit's positions differ from the pool's
+    (tmp_path / "plug.py").write_text("from hrmodel.models import RunGapModel\nMODEL = RunGapModel(tau_hr=True)\n")
+    models = (RUN, load_model(tmp_path / "plug.py"))
+    a = fit(RUN, ss, w)
+    cv = [cross_validate(m, ss, fix=NO_SLOW) for m in models]
+    boot = bootstrap(RUN, ss, a, n=3, seed=2)
+    with SessionPool(ss, 2) as pool:
+        b = fit(RUN, ss, w, executor=pool)
+        cv_pool = [cross_validate(m, ss, fix=NO_SLOW, executor=pool) for m in models]
+        assert len(bootstrap(RUN, ss, b, n=6, seed=2, executor=pool, progress=lambda k: k >= 1).draws) == 1
+        boot_pool = bootstrap(RUN, ss, b, n=3, seed=2, executor=pool)
+        with pytest.raises(ValueError, match="SessionPool"):
+            fit(RUN, list(ss), executor=pool)
+    assert np.array_equal(a.theta, b.theta) and a.cost == b.cost and np.array_equal(a.index, b.index)
+    assert all(np.array_equal(x, y) for x, y in zip(a.h, b.h, strict=True))
+    for (e1, p1), (e2, p2) in zip(cv, cv_pool):
+        assert np.array_equal(e1, e2) and all(np.array_equal(x, y) for x, y in zip(p1, p2, strict=True))
+    assert np.array_equal(boot.draws, boot_pool.draws) and np.array_equal(boot.h_typ, boot_pool.h_typ)
 
 
 def test_bootstrap_progress_hook_and_early_stop(data):

@@ -175,7 +175,8 @@ The engine is importable on its own:
   `grade_form="quad_linear"`, stored in the fit's model options; `grade_f` evaluates either form.
 - `hrmodel.fit`: weighted fits, bootstrap and jackknife ensembles (with `groups`, each group's typical
   baseline too), cross-validation, rolling fits and grade-curve tables. `fit`, `cross_validate` and `bootstrap`
-  take `workers`, processes that give the same result as one.
+  take `workers`, processes that give the same result as one, or `executor`, a `SessionPool` of the same
+  sessions list that several calls share instead of each starting its own processes.
 
 ## Tests
 
