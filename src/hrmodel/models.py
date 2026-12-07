@@ -167,13 +167,15 @@ N_CORE = 7
 
 
 @njit(cache=True)
-def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
+def _sensitivities(dt, gap, reset, hr_obs, P, dP, dH, h, seg, nseg, k, tau, tau_dn, d, p_d, tau_w, beta_tau):
     """_simulate's HR and its exact derivatives, propagated along the recursion. J's columns: the N_CORE
-    dynamics parameters (J_K ... J_BETA), then one per column of dP (dP[:, j] = dP/dtheta_j per sample), then
-    one per segment baseline."""
+    dynamics parameters (J_K ... J_BETA), then one per column of dP (dP[:, j] = dP/dtheta_j per sample), then one
+    per column of dH (dH[:, j] = dh/dtheta_j per sample, for parameters added to the baseline), then one per
+    segment baseline."""
     n = len(dt)
     m = dP.shape[1]
-    nc = N_CORE + m + nseg
+    nb = dH.shape[1]
+    nc = N_CORE + m + nb + nseg
     hr = np.empty(n)
     J = np.empty((n, nc))
     Sx = np.zeros(nc)  # dx/dcolumn
@@ -241,11 +243,15 @@ def _sensitivities(dt, gap, reset, hr_obs, P, dP, h, seg, nseg, k, tau, tau_dn, 
                 q = N_CORE + j
                 Sw[q] = Sw[q] * e + gain * dP[i, j]
                 Sx[q] = Sx[q] * keep + (k * dP[i, j] + d * Sw[q]) * A
+            # parameters added to the baseline, which the slow stage never sees
+            for j in range(nb):
+                c = N_CORE + m + j
+                Sx[c] = Sx[c] * keep + dH[i, j] * A
             # baselines
-            for j in range(N_CORE + m, nc):
+            for j in range(N_CORE + m + nb, nc):
                 Sw[j] *= e
                 Sx[j] = Sx[j] * keep + d * Sw[j] * A
-            Sx[N_CORE + m + seg[i]] += A
+            Sx[N_CORE + m + nb + seg[i]] += A
             x += (eq - x) * A
         hr[i] = x
         for j in range(nc):
@@ -319,26 +325,30 @@ def _grade_f_grad(a, b, c, grade_pct, form="quad", floor=GRADE_FLOOR):
     return x * on, t * (up & on), t * (~up & on)
 
 
-def _kernel_jac(model, theta, h, s, P, dP, tau_dn, cols):
-    """(J_theta, J_h) from _sensitivities: J_theta's column j is the sum of the kernel columns cols[j].
+def _kernel_jac(model, theta, h, s, P, dP, tau_dn, cols, dH=None):
+    """(J_theta, J_h) from _sensitivities: J_theta's column j is the sum of the kernel columns cols[j]. dH: the
+    per-sample derivatives of the baseline term (none by default).
 
     Only models with tau_hr opt in (as jac): finite differences there cost a simulation per parameter, each with
     exponentials per step that cannot be reused. Without tau_hr, fits keep finite differences, which reproduce
     the legacy scripts' fits; exact derivatives move the optimizer's stopping point by about 1e-5."""
     k, tau, d, p_d, tau_w = theta[:5]
-    _, J = _sensitivities(s.dt, s.gap, s.reset, s.hr, P, dP, h, s.seg, s.n_seg, k, tau, tau_dn, d, p_d, tau_w,
+    dH = np.zeros((len(P), 0)) if dH is None else dH
+    _, J = _sensitivities(s.dt, s.gap, s.reset, s.hr, P, dP, dH, h, s.seg, s.n_seg, k, tau, tau_dn, d, p_d, tau_w,
                           float(_beta(model, theta)))  # fmt: skip
-    nk = N_CORE + dP.shape[1]
+    nk = N_CORE + dP.shape[1] + dH.shape[1]
     pick = np.zeros((nk, len(cols)))
     for j, cs in enumerate(cols):
         pick[list(cs), j] = 1.0
     return J[:, :nk] @ pick, J[:, nk:]
 
 
-def _run_cols(n_effort, tau_hr):
-    """Kernel columns of run_gap's theta: tau acts both ways, then the effort parameters, then beta_tau."""
+def _run_cols(n_effort, tau_hr, n_base=0):
+    """Kernel columns of run_gap's theta: tau acts both ways, then the effort parameters, then those added to the
+    baseline, then beta_tau."""
     core = [(J_K,), (J_TAU, J_TAU_DN), (J_D,), (J_PD,), (J_TW,)]
-    return core + [(N_CORE + j,) for j in range(n_effort)] + ([(J_BETA,)] if tau_hr else [])
+    extra = [(N_CORE + j,) for j in range(n_effort + n_base)]
+    return core + extra + ([(J_BETA,)] if tau_hr else [])
 
 
 class RunGapModel(HRModel):
