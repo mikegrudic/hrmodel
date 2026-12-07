@@ -7,9 +7,9 @@ import pytest
 from test_fit import JOINT, JOINT_S, RUN, TRUE_SLOW, synth_joint, synth_runs, synth_scaled, synth_tau_hr
 
 from hrmodel import report
-from hrmodel.cli import main, parse
+from hrmodel.cli import held, main, parse
 from hrmodel.fit import bootstrap, fit, grade_curve_table, jackknife
-from hrmodel.models import GRADE_FORMS, RunGapModel, RunGapSurfacesModel
+from hrmodel.models import GRADE_FORMS, RidePowerModel, RunGapModel, RunGapSurfacesModel
 
 LOCAL = Path(__file__).resolve().parent / "local"
 
@@ -137,6 +137,17 @@ def test_grade_form_report(tmp_path, fitted, joint):
     report.write_markdown(tmp_path / "p.md", RUN, plain, report.quantities(RUN, plain), {"title": "t", "facts": {}})
     assert "25 %" not in (tmp_path / "p.md").read_text()
     assert set(report.GRADE_FORM_TEXT) == set(GRADE_FORMS)
+
+
+def test_threshold_flag_and_held_parameters():
+    """Runs hold p_d = 0 unless --threshold; rides' model holds it itself. --no-slow holds d and tau_w too."""
+    ride = RidePowerModel()
+    assert held(parse(["run", "--data", "x"]), RUN) == {"p_d": 0.0}
+    assert held(parse(["run", "--data", "x", "--threshold"]), RUN) == {}
+    assert held(parse(["ride", "--data", "x"]), ride) == {} and parse(["ride", "--data", "x", "--threshold"]).threshold
+    assert held(parse(["run", "--data", "x", "--no-slow"]), RUN) == {"d": 0.0, "p_d": 0.0, "tau_w": 600.0}
+    assert held(parse(["run", "--data", "x", "--no-slow", "--threshold"]), RUN) == {"d": 0.0, "p_d": 2.5,
+                                                                                    "tau_w": 600.0}  # fmt: skip
 
 
 def test_trail_scale_needs_joint(tmp_path):

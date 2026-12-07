@@ -1,7 +1,7 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
     hrmodel run  --data runs  [--surface road|trail|both|joint [--trail-scale]] [--window 91 | --exp 30]
-                 [--until 2026-12-01] [--tau-hr] [--grade-form quad|quad_linear]
+                 [--until 2026-12-01] [--tau-hr] [--grade-form quad|quad_linear] [--threshold]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
                  [--no-slow-fall | --tau-hr]
 
@@ -54,6 +54,8 @@ def parse(argv=None):
         p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="processes for the multistart, cross-validation and bootstrap")
         p.add_argument("--robust", action="store_true", help="soft-L1 loss (4 bpm scale), for wrist HR with glitches")
         p.add_argument("--no-slow", action="store_true", help="switch off the slow stage")
+        p.add_argument("--threshold", action="store_true",
+                       help="fit p_d, the effort below which the slow stage doesn't build; otherwise p_d = 0")
         p.add_argument("--no-cv", action="store_true", help="skip the held-out error estimate")
         p.add_argument("--tau-hr", action="store_true",
                        help="the fast time constant depends on HR, both ways: tau exp(beta_tau (HR - 145) / 10)"
@@ -74,7 +76,6 @@ def parse(argv=None):
                            "its tangent line beyond")
         else:
             p.add_argument("--cad-form", choices=["linear", "quad", "cubic", "none"], default="linear")
-            p.add_argument("--threshold", action="store_true", help="fit p_d, the power below which the slow stage doesn't build")
             p.add_argument("--no-slow-fall", action="store_true",
                            help="one fast time constant tau for falling HR as for rising, instead of fitting tau_dn")
     return ap.parse_args(argv)
@@ -93,6 +94,15 @@ def _select(args, until, since):
         return select(sums, since=since, until=until, sports=("running",), sub_sports=SURFACES[args.surface],
                       need_hr=True, need_altitude=True, exclude=set(args.exclude))
     return select(sums, since=since, until=until, sports=("cycling",), need_hr=True, exclude=set(args.exclude))
+
+
+def held(args, model):
+    """Parameters the options hold: for runs without --threshold p_d = 0 (the ride model holds it itself), and with
+    --no-slow d = 0 with p_d and tau_w, then unidentified."""
+    fix = {"p_d": 0.0} if args.kind == "run" and not args.threshold else {}
+    if args.no_slow:
+        return {"d": 0.0, "p_d": fix.get("p_d", model.params[3].x0), "tau_w": model.params[4].x0}
+    return fix
 
 
 def main(argv=None):
@@ -136,8 +146,7 @@ def main(argv=None):
     else:
         model = RidePowerModel(cad_form=None if args.cad_form == "none" else args.cad_form, threshold=args.threshold,
                                slow_fall=not (args.no_slow_fall or args.tau_hr), tau_hr=args.tau_hr)  # fmt: skip
-    fix = {"d": 0.0, "p_d": model.params[3].x0, "tau_w": model.params[4].x0} if args.no_slow else {}
-    fix = {**fix, **(model.absent(sessions) if joint else {})} or None
+    fix = {**held(args, model), **(model.absent(sessions) if joint else {})} or None
     loss = dict(robust=args.robust)
     surface = f"_{args.surface}" if args.kind == "run" else ""
     out = args.out or f"hrmodel_{args.kind}{surface}_{until:%Y-%m-%d}"
@@ -169,7 +178,7 @@ def main(argv=None):
             "Loss": "soft-L1, 4 bpm scale" if args.robust else "least squares",
             **({"Grade": f"altitude slope over +-{args.grade_half_m:g} m", "Speed": args.speed,
                 "Grade factor": report.GRADE_FORM_TEXT[args.grade_form]} if args.kind == "run" else {}),
-            "Slow stage": "off" if args.no_slow else "on",
+            "Slow stage": "off" if args.no_slow else "on, threshold p_d fitted" if args.threshold else "on, p_d = 0",
             **({"Fast time constant": "tau(HR) = tau exp(beta_tau (HR - 145) / 10), both ways"} if args.tau_hr else {}),
             **({"Trail effort factor": "s_t fitted: trail effort P = s_t v f_t(g)"} if joint and args.trail_scale else {}),
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",

@@ -344,7 +344,9 @@ def _run_cols(n_effort, tau_hr):
 class RunGapModel(HRModel):
     """Runs: P = v * f(g) with f the grade factor (a, b, c) of grade_form (grade_f), or a fixed curve f(grade_pct)
     when given (for comparing against published curves). To switch off the slow stage, fix d = 0 together with p_d
-    and tau_w, which are then unidentified. tau_hr: the fast time constant depends on HR (beta_tau, last)."""
+    and tau_w, which are then unidentified. Fitted, p_d is at least 1 m/s; to have the slow stage build from any
+    speed, fix p_d = 0, as the CLI does without --threshold. tau_hr: the fast time constant depends on HR (beta_tau,
+    last)."""
 
     version = 1
     channels = ("v", "g")

@@ -10,6 +10,7 @@ from hrmodel.fit import (
     Ensemble,
     Fit,
     SessionPool,
+    _prepare,
     baselines,
     bootstrap,
     cross_validate,
@@ -132,6 +133,21 @@ def test_fix_pins_parameters(data):
     assert f.free == ("k", "tau", "a", "b", "c")
     with pytest.raises(ValueError, match="unknown"):
         fit(RUN, data[0][:3], fix={"q": 1.0})
+
+
+def test_fix_outside_bounds(data):
+    """p_d = 0, below its bound when fitted: held there through the fit, its multistart starts dropped, and through
+    the jackknife, bootstrap and cross-validation."""
+    ss = data[0][:4]
+    zero = {"p_d": 0.0}
+    _, prob, x0s = _prepare(RUN, ss, None, False, 4.0, 5, zero, None, True)
+    assert len(x0s) == len(RUN.params[4].starts) and "p_d" not in [RUN.params[j].name for j in prob.free]
+    f = fit(RUN, ss, fix=zero)
+    assert f.theta[3] == 0.0 and "p_d" not in f.free and f.options["fix"] == zero
+    assert np.all(jackknife(f).draws[:, 3] == 0.0)
+    assert np.all(bootstrap(RUN, ss, f, n=2).draws[:, 3] == 0.0)
+    err, _ = cross_validate(RUN, ss, fix=zero)
+    assert np.all(np.isfinite(err))
 
 
 def test_baselines_reproduce_fit(data, base):

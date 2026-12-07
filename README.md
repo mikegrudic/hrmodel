@@ -41,6 +41,20 @@ fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
 well determined. Runs keep one tau: their falls are mostly stops, and tau_dn
 gained nothing on road runs and was unstable on trail runs.
 
+The slow stage builds from any effort: p_d is held at 0 unless `--threshold`
+fits it (from 1 m/s up on runs). On the author's chest-strap runs, held out
+(three-fold cross-validation by session, with paired session-bootstrap
+intervals), holding it at 0 instead of fitting it changed the error by -0.10 bpm
+RMS (-0.19 to -0.02) on road over the whole history (66 runs) and by -0.17
+(-0.32 to -0.06) on trail (70 runs); over 91 days, by -0.02 on road and +0.004
+on trail, within noise. A fitted p_d wanders between folds (jackknife sd 0.4 to
+0.8 m/s), and over the whole history it runs to 0 when its bound allows; a
+lower bound added nothing reliable. With p_d = 0, d and tau_w stay identified
+and d is about three times tighter. d * tau_w comes out lower (road 8.3 to 5.6
+bpm per m/s), and steady-state HR moves by under 1 bpm at 10:00/mi GAP and 1
+to 2 bpm at 8:00/mi. On rides, held-out error has not supported freeing it
+either.
+
 With `--tau-hr` the fast time constant depends on heart rate, rising and
 falling alike:
 
@@ -128,7 +142,7 @@ Runs without altitude are skipped.
 | `--no-slow` | Switches off the slow stage |
 | `--trail-scale` | Fits s_t, trail's effort at flat relative to road (`--surface joint`) |
 | `--cad-form quad\|cubic\|none` | Cadence term shape (rides) |
-| `--threshold` | Fits p_d (rides) |
+| `--threshold` | Fits p_d, the effort below which the slow stage doesn't build; otherwise p_d = 0 |
 | `--no-slow-fall` | One tau for falling HR as for rising, instead of fitting tau_dn (rides) |
 | `--tau-hr` | The fast time constant depends on HR, tau(HR) = tau exp(beta_tau (HR - 145) / 10); on rides in place of tau_dn |
 | `--grade-form quad_linear` | The grade factor is the quadratic inside ±25 % and its tangent line beyond (runs) |
