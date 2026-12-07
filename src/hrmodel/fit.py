@@ -449,7 +449,11 @@ def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=
     """Held-out errors and predictions. Fold k holds out sessions i with i % n_folds == k: everything is refit
     on the others, then only the held-out sessions' baselines. Returns (errors scored as in scored(),
     concatenated in session order; modeled HR per session). workers: processes for the folds' starts, all at
-    once; the result is the same with any number."""
+    once; the result is the same with any number.
+
+    A model's absent() parameters, those no session of a fold's training determines, are held at their start
+    values in that fold (fix still wins). A held-out session that needs them is predicted and scored with
+    those values: a trail run in a fold trained on road alone, with the default trail curve."""
     w = np.ones(len(sessions)) if w is None else np.asarray(w, float)
     loss = dict(robust=robust, f_scale=f_scale, stride=stride)
     folds = []
@@ -457,7 +461,9 @@ def cross_validate(model, sessions, w=None, *, n_folds=3, robust=False, f_scale=
         test = [i for i in range(len(sessions)) if i % n_folds == k]
         wk = w.copy()
         wk[test] = 0.0
-        folds.append((test, *_prepare(model, sessions, wk, robust, f_scale, stride, fix, None, True)))
+        held = model.absent([s for s, x in zip(sessions, wk) if x > 0]) if hasattr(model, "absent") else {}
+        fk = {**held, **(fix or {})}
+        folds.append((test, *_prepare(model, sessions, wk, robust, f_scale, stride, fk, None, True)))
     sols = _solve_starts(model, sessions, [(index, prob, x0s) for _, index, prob, x0s in folds], workers)
     preds = [None] * len(sessions)
     for (test, index, prob, _), fold_sols in zip(folds, sols):

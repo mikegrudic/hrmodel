@@ -604,6 +604,23 @@ def test_jackknife_groups_match_delete_one_refits():
         assert ens.h_typ_by[g].std() == pytest.approx(sd, rel=0.15), g
 
 
+@pytest.mark.parametrize("model", [JOINT, RunGapSurfacesModel(trail_scale=True, tau_hr=True, grade_form="quad_linear")])
+def test_cross_validation_holds_a_surface_absent_from_a_fold(model):
+    """One trail run among road runs: the fold that holds it out trains on road alone, so it holds the trail
+    parameters at their start, and the trail run is predicted with them after refitting its baseline."""
+    ss, _, groups = synth_joint(5, 1, 3)
+    i = groups.index("trail")
+    _, preds = cross_validate(model, ss, fix=TRUE_SLOW)
+    w = np.array([float(j % 3 != i % 3) for j in range(len(ss))])
+    held = model.absent([s for s, x in zip(ss, w) if x > 0])
+    assert set(held) == {"a_t", "b_t", "c_t"} | ({"s_t"} if model.trail_scale else set())
+    f = fit(model, ss, w, fix={**held, **TRUE_SLOW})
+    assert not set(held) & set(f.free)
+    out = [j for j in range(len(ss)) if w[j] == 0]  # the fold's held-out sessions, their baselines refit together
+    h = baselines(model, f.theta, [ss[j] for j in out])[out.index(i)]
+    assert np.array_equal(preds[i], model.predict(f.theta, h[ss[i].seg], ss[i]))
+
+
 def test_bootstrap_groups(joint):
     ss, _, groups, f = joint
     plain = bootstrap(JOINT, ss, f, n=3, seed=1)

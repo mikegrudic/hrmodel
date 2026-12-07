@@ -51,6 +51,8 @@ class HRModel:
         derived(theta, h_typ) -> dict   reported quantities that are less correlated than theta
         jac(theta, h, s) -> (J_theta, J_h)  exact derivatives of predict: (n, len(params)) and
                              (n, s.n_seg), the latter with respect to each segment's baseline
+        absent(sessions) -> {name: value}  parameters no data in sessions determine, and where to hold them;
+                             cross-validation holds them in a fold whose training lacks those data
     """
 
     name = ""
