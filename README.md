@@ -32,6 +32,16 @@ than road) with whole runs labelled trail, because the road stretches of trail
 runs were fitted as trail, and at 1.11 with each stretch labelled from a map,
 where held out it could not be told apart from the additive trail offset.
 
+In Python, `RunGapSurfacesModel(trail_delta=True)` reads the session channel
+"trail" per sample, so a run can switch surface, and adds a fitted offset
+delta_t (bpm) to HR_eq on trail samples. Only sessions with samples on both
+surfaces identify it; `absent()` holds it at 0 without one. With trail runs'
+stretches labelled from a map (their road stretches on the road curve), it
+lowered the held-out error of trail runs that switch surface by 0.21 bpm per run
+(95 % from 0.11 to 0.33; chest-strap runs, 5-fold cross-validation) and left
+road runs unchanged; delta_t came out at +5.6 bpm. The CLI labels whole runs, so
+it does not offer the option.
+
 On rides, HR falls with its own time constant tau_dn. On 18 rides of the
 author's it came out at 84 ± 6 s against 58 ± 6 s for tau, and held-out error
 fell from 2.88 to 2.74 bpm (better on 10 of the 18); the slow stage stayed as
