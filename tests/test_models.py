@@ -1,4 +1,3 @@
-import copy
 import pickle
 
 import numpy as np
@@ -219,11 +218,10 @@ def test_tau_hr_is_frozen_at_the_start_of_each_step():
 def test_tau_hr_option():
     """Off (the default), each model is the one fits were made with before the option: its parameters, options and
     version. On, beta_tau comes last; on rides it takes tau_dn's place, and slow_fall cannot be on with it."""
-    run, joint, ride = RunGapModel(tau_hr=True), RunGapSurfacesModel(True, tau_hr=True), RidePowerModel(tau_hr=True)
+    run, joint, ride = RunGapModel(tau_hr=True), RunGapSurfacesModel(tau_hr=True), RidePowerModel(tau_hr=True)
     assert RunGapModel().names == ("k", "tau", "d", "p_d", "tau_w", "a", "b", "c") and RunGapModel().options == {}
     assert run.names == (*RunGapModel().names, "beta_tau") and run.options == {"tau_hr": True}
-    assert joint.names == (*RunGapSurfacesModel(True).names, "beta_tau")
-    assert joint.options == {"trail_scale": True, "tau_hr": True}
+    assert joint.names == (*RunGapSurfacesModel().names, "beta_tau") and joint.options == {"tau_hr": True}
     assert RidePowerModel().names[-1] == "tau_dn"
     assert ride.names == (*RidePowerModel().names[:7], "beta_tau") and "tau_dn" not in ride.names
     assert ride.options == {"cad_form": "linear", "threshold": False, "slow_fall": False, "tau_hr": True}
@@ -240,7 +238,6 @@ def test_tau_hr_option():
     [
         (RunGapModel, {}),
         (RunGapSurfacesModel, {}),
-        (RunGapSurfacesModel, {"trail_scale": True}),
         (RidePowerModel, {"cad_form": "linear", "threshold": False, "slow_fall": True}),
         (RidePowerModel, {"cad_form": None, "threshold": True, "slow_fall": False}),
     ],
@@ -254,12 +251,11 @@ def test_old_options_rebuild_the_model_without_tau_hr(cls, stored):
 
 
 def test_joint_tau_hr_is_not_held_with_a_surface():
-    j = RunGapSurfacesModel(trail_scale=True, tau_hr=True)
+    j = RunGapSurfacesModel(tau_hr=True)
     road = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.zeros(10)}, n=10)
     trail = planned({"v": np.full(10, 3.0), "g": np.zeros(10), "trail": np.ones(10)}, n=10)
-    assert j.absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0, "s_t": 1.0}
+    assert j.absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0}
     assert j.absent([trail]) == {"a": 3.0, "b": 12.0, "c": 12.0}
-    assert RunGapSurfacesModel(tau_hr=True).absent([road]) == {"a_t": 3.0, "b_t": 12.0, "c_t": 12.0}
 
 
 def test_joint_model_runs_each_surface_on_its_curve():
@@ -296,52 +292,14 @@ def test_joint_model_holds_the_curve_of_an_absent_surface():
     assert j.absent([t]) == {"a": 3.0, "b": 12.0, "c": 12.0} and j.absent([s, t]) == {}
 
 
-def test_trail_scale_option():
-    """Off (the default), the joint model is the one fits were made with before the option: its parameters, no
-    options, so an old fit's stored options rebuild it. On, s_t comes last."""
-    off, on = RunGapSurfacesModel(), RunGapSurfacesModel(trail_scale=True)
-    assert off.names == (*RunGapModel().names, "a_t", "b_t", "c_t") and off.options == {}
-    assert on.names == (*off.names, "s_t") and on.options == {"trail_scale": True}
-    assert off.version == on.version == 1
-    assert RunGapSurfacesModel(**off.options).names == off.names
-    assert RunGapSurfacesModel(**on.options).names == on.names
-
-
-def with_speed(s, factor):
-    out = copy.copy(s)
-    out.channels = {**s.channels, "v": s.channels["v"] * factor}
-    return out
-
-
-def test_trail_scale_scales_trail_effort_only():
-    """On trail, P = s_t v f_t(g): run_gap on the trail curve at s_t times the speed. Road ignores s_t, and at
-    s_t = 1 trail is bit for bit the model without it."""
-    s, _ = mixed_session(seed=1)
-    j, m = RunGapSurfacesModel(trail_scale=True), RunGapModel()
-    h = np.full(len(s.t), 95.0)
-    theta = np.r_[JOINT_THETA, 1.15]
-    s.channels["trail"] = np.zeros(len(s.t))
-    assert np.array_equal(j.predict(theta, h, s), m.predict(RUN_THETA, h, s))
-    s.channels["trail"] = np.ones(len(s.t))
-    want = m.predict(np.r_[RUN_THETA[:5], JOINT_THETA[8:]], h, with_speed(s, 1.15))
-    assert np.allclose(j.predict(theta, h, s), want, rtol=0, atol=1e-9)
-    assert np.array_equal(j.predict(np.r_[JOINT_THETA, 1.0], h, s), RunGapSurfacesModel().predict(JOINT_THETA, h, s))
-    assert j.grade_factor(theta, 0.0, "trail") == 1.0  # the curves stay grade-only
-
-
-def test_trail_scale_steady_state():
-    """Flat trail at 10:00/mi settles where derived says, s_t included; road's derived quantities ignore s_t,
-    and the f values stay the grade curve's."""
-    j = RunGapSurfacesModel(trail_scale=True)
-    theta = np.r_[JOINT_THETA, 1.15]
-    n = 20000
-    s = planned({"v": np.full(n, 1609.344 / 600), "g": np.zeros(n), "trail": np.ones(n)}, n=n)
-    d = j.derived(theta, 104.0, "trail")
-    assert j.predict(theta, np.full(n, 104.0), s)[-1] == pytest.approx(d["HR_10"], abs=1e-6)
-    assert d["HR_10"] > RunGapSurfacesModel().derived(JOINT_THETA, 104.0, "trail")["HR_10"] + 1.0
-    assert j.derived(theta, 100.0) == RunGapModel().derived(RUN_THETA, 100.0)
-    assert d["f_up10"] == j.grade_factor(theta, 10.0, "trail")
-    assert j.absent([planned({"v": np.ones(10), "g": np.zeros(10), "trail": np.zeros(10)}, n=10)])["s_t"] == 1.0
+def test_joint_model_has_no_trail_scale():
+    """The trail effort factor s_t was dropped. The options are keyword-only, so a positional trail_scale cannot turn
+    into another option."""
+    for bad in ((True,), ()):
+        with pytest.raises(TypeError):
+            RunGapSurfacesModel(*bad, **({} if bad else {"trail_scale": True}))
+    assert RunGapSurfacesModel().names == (*RunGapModel().names, "a_t", "b_t", "c_t")
+    assert not hasattr(RunGapSurfacesModel(), "scale")
 
 
 def test_long_steps_match_substeps():
@@ -441,8 +399,7 @@ def _steady_curve(g):
 JAC_THETA = {"run": RUN_THETA, "joint": JOINT_THETA, "ride": np.r_[RIDE_THETA[:3], 1.2, RIDE_THETA[4:]]}
 JAC_MODELS = [
     *[(RunGapModel(tau_hr=th, grade_form=f), "run") for th in (False, True) for f in GRADE_FORMS],
-    *[(RunGapSurfacesModel(ts, tau_hr=th, grade_form=f), "joint")
-      for ts in (False, True) for th in (False, True) for f in GRADE_FORMS],
+    *[(RunGapSurfacesModel(tau_hr=th, grade_form=f), "joint") for th in (False, True) for f in GRADE_FORMS],
     *[(RunGapModel(curve=_steady_curve, tau_hr=th), "run") for th in (False, True)],
     *[(RidePowerModel(cad, **o), "ride")
       for cad in (*CAD_FORMS, None) for o in ({"threshold": True}, {"slow_fall": False}, {"tau_hr": True})],
@@ -466,7 +423,7 @@ def test_exact_jacobian_matches_finite_differences(model, kind):
     """The sensitivities propagated along the recursion against central differences of predict, every
     parameter and segment baseline; tau_hr models also pass check_model's own test of jac."""
     s = jac_session()
-    extra = {"s_t": 1.1, "beta_tau": 0.25}
+    extra = {"beta_tau": 0.25}
     theta = np.array([extra[n] if n in extra else JAC_THETA[kind][i] for i, n in enumerate(model.names)])
     h = 95.0 + 5.0 * s.seg
     Jt, Jh = model._jac(theta, h, s)
@@ -595,10 +552,10 @@ def test_grade_form_option():
     m = RunGapModel(grade_form=NEW, tau_hr=True)
     assert m.options == {"tau_hr": True, "grade_form": NEW} and m.names == RunGapModel(tau_hr=True).names
     assert RunGapModel(**m.options).grade_form == NEW and m.version == RunGapModel.version
-    j = RunGapSurfacesModel(trail_scale=True, grade_form=NEW)
-    assert j.options == {"trail_scale": True, "grade_form": NEW} and RunGapSurfacesModel(**j.options).grade_form == NEW
-    assert j.names == RunGapSurfacesModel(trail_scale=True).names
-    theta = np.r_[JOINT_THETA, 1.1]
+    j = RunGapSurfacesModel(grade_form=NEW)
+    assert j.options == {"grade_form": NEW} and RunGapSurfacesModel(**j.options).grade_form == NEW
+    assert j.names == RunGapSurfacesModel().names
+    theta = JOINT_THETA
     for surface, i in (("road", 5), ("trail", 8)):
         assert np.array_equal(j.grade_factor(theta, GRID, surface), grade_f(*theta[i : i + 3], GRID, NEW))
     with pytest.raises(ValueError, match="grade_form"):
@@ -647,9 +604,9 @@ def test_ride_options_set_free_parameters():
 
 @pytest.mark.parametrize(
     "model",
-    [RunGapModel(), RunGapSurfacesModel(), RunGapSurfacesModel(trail_scale=True), RidePowerModel(),
-     RidePowerModel("cubic", threshold=True), RidePowerModel(slow_fall=False), RunGapModel(tau_hr=True),
-     RunGapSurfacesModel(True, tau_hr=True), RidePowerModel(tau_hr=True)],
+    [RunGapModel(), RunGapSurfacesModel(), RidePowerModel(), RidePowerModel("cubic", threshold=True),
+     RidePowerModel(slow_fall=False), RunGapModel(tau_hr=True), RunGapSurfacesModel(tau_hr=True),
+     RidePowerModel(tau_hr=True)],
 )
 def test_check_model_passes_builtins(model):
     assert check_model(model) == []

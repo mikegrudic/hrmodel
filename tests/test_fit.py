@@ -1,4 +1,3 @@
-import copy
 import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -645,7 +644,7 @@ def test_jackknife_groups_match_delete_one_refits():
         assert ens.h_typ_by[g].std() == pytest.approx(sd, rel=0.15), g
 
 
-@pytest.mark.parametrize("model", [JOINT, RunGapSurfacesModel(trail_scale=True, tau_hr=True, grade_form="quad_linear")])
+@pytest.mark.parametrize("model", [JOINT, RunGapSurfacesModel(tau_hr=True, grade_form="quad_linear")])
 def test_cross_validation_holds_a_surface_absent_from_a_fold(model):
     """One trail run among road runs: the fold that holds it out trains on road alone, so it holds the trail
     parameters at their start, and the trail run is predicted with them after refitting its baseline."""
@@ -654,7 +653,7 @@ def test_cross_validation_holds_a_surface_absent_from_a_fold(model):
     _, preds = cross_validate(model, ss, fix=TRUE_SLOW)
     w = np.array([float(j % 3 != i % 3) for j in range(len(ss))])
     held = model.absent([s for s, x in zip(ss, w) if x > 0])
-    assert set(held) == {"a_t", "b_t", "c_t"} | ({"s_t"} if model.trail_scale else set())
+    assert set(held) == {"a_t", "b_t", "c_t"}
     f = fit(model, ss, w, fix={**held, **TRUE_SLOW})
     assert not set(held) & set(f.free)
     out = [j for j in range(len(ss)) if w[j] == 0]  # the fold's held-out sessions, their baselines refit together
@@ -689,61 +688,6 @@ def test_grade_curve_table_per_surface(joint):
     assert np.allclose(tab["draws"], [JOINT.grade_factor(th, g, "trail") for th in ens.draws])
     road = grade_curve_table(JOINT, ens, ss, min_minutes=5.0)
     assert np.allclose(road["f"], JOINT.grade_factor(f.theta, road["grade_pct"]))
-
-
-# --- the joint model's trail effort factor s_t -----------------------------------------------------------------
-
-JOINT_S = RunGapSurfacesModel(trail_scale=True)
-
-
-def synth_scaled(n_road, n_trail, seed, s_t):
-    """synth_joint's sessions with trail effort s_t times as high: trail HR simulated by run_gap on the trail curve
-    at s_t times the speed, so the data do not come from the joint model's own code."""
-    ss, hs, groups = synth_joint(n_road, n_trail, seed)
-    rng = np.random.default_rng(seed + 200)
-    for s, h, g in zip(ss, hs, groups):
-        if g == "trail":
-            fast = copy.copy(s)
-            fast.channels = {**s.channels, "v": s.channels["v"] * s_t}
-            gone = np.isnan(s.hr)
-            s.hr = RUN.predict(np.r_[TRUE[:5], TRUE_J[8:]], np.full(len(s.t), h), fast)
-            s.hr += 0.5 * rng.standard_normal(len(s.t))
-            s.hr[gone] = np.nan
-    return ss, hs, groups
-
-
-def test_trail_scale_recovery():
-    ss, hs, _ = synth_scaled(5, 5, 0, 1.15)
-    f = fit(JOINT_S, ss, fix=TRUE_SLOW)
-    i = JOINT_S.names.index("s_t")
-    assert f.theta[i] == pytest.approx(1.15, abs=0.02)
-    assert np.allclose(f.theta[:i], TRUE_J, rtol=0.08)
-    assert np.allclose(np.concatenate(f.h), hs, atol=0.5)
-
-
-def test_trail_scale_interval_covers_one(joint):
-    """Trail data with no scale of their own: s_t comes out near 1, and its interval covers 1 and is narrow."""
-    ss = joint[0]
-    f = fit(JOINT_S, ss, fix=TRUE_SLOW)
-    i = JOINT_S.names.index("s_t")
-    ens = jackknife(f, n_draws=400)
-    lo, hi = ens.band(ens.draws[:, i], 0.95)
-    assert lo < 1.0 < hi and hi - lo < 0.05
-    assert f.theta[i] == pytest.approx(1.0, abs=0.01)
-
-
-def test_trail_scale_warm_start_from_a_fit_without_it(joint, tmp_path):
-    """A fit made without s_t starts one with it (s_t from 1), which can only fit as well or better; the option
-    round-trips through Fit.save, so a stored fit rebuilds its model."""
-    ss, _, _, old = joint
-    old.save(tmp_path)
-    prev = Fit.load(tmp_path)
-    assert prev.model_options == {} and RunGapSurfacesModel(**prev.model_options).names == prev.names
-    f = fit(JOINT_S, ss, start=dict(zip(prev.names, prev.theta)), multistart=False)
-    assert f.free == JOINT_S.names and f.cost <= old.cost * (1 + 1e-9)
-    assert f.theta[-1] == pytest.approx(1.0, abs=0.01)
-    f.save(tmp_path)
-    assert Fit.load(tmp_path).model_options == {"trail_scale": True}
 
 
 # --- against the legacy scripts (private data) --------------------------------------------------------------

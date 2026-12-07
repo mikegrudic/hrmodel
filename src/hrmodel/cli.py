@@ -1,6 +1,6 @@
 """hrmodel run|ride: fit a heart-rate model to a folder of FIT files and report bootstrapped parameters.
 
-    hrmodel run  --data runs  [--surface road|trail|both|joint [--trail-scale]] [--window 91 | --exp 30]
+    hrmodel run  --data runs  [--surface road|trail|both|joint] [--window 91 | --exp 30]
                  [--until 2026-12-01] [--tau-hr] [--grade-form quad|quad_linear] [--threshold]
     hrmodel ride --data rides [--window 120 | --exp 30] [--cad-form linear|quad|cubic|none] [--threshold]
                  [--no-slow-fall | --tau-hr]
@@ -69,8 +69,6 @@ def parse(argv=None):
                            help=f"grade is the altitude slope over +-M meters (default {GRADE_HALF_M:g})")
             p.add_argument("--speed", choices=SPEEDS, default="distance",
                            help=f"distance (default): distance over +-{SPEED_HALF_S:g} s; watch: the recorded speed, which lags grade")
-            p.add_argument("--trail-scale", action="store_true",
-                           help="with --surface joint: fit s_t, trail's effort at flat relative to road (P = s_t v f_t(g))")
             p.add_argument("--grade-form", choices=GRADE_FORMS, default="quad",
                            help="grade factor: quad (default), or quad_linear: the quadratic inside +-25 %% grade and "
                            "its tangent line beyond")
@@ -107,8 +105,6 @@ def held(args, model):
 
 def main(argv=None):
     args = parse(argv)
-    if args.kind == "run" and args.trail_scale and args.surface != "joint":
-        sys.exit("--trail-scale needs --surface joint")
     until = args.until or datetime.now(UTC)
     if args.exp:
         kernel, bw, span = "exp", args.exp, EXP_CUT * args.exp
@@ -140,7 +136,7 @@ def main(argv=None):
         groups = ["road" if s.sub_sport in ROAD else "trail" for s in sessions]
         for s, g in zip(sessions, groups):
             s.channels["trail"] = np.full(len(s.t), float(g == "trail"))
-        model = RunGapSurfacesModel(trail_scale=args.trail_scale, tau_hr=args.tau_hr, grade_form=args.grade_form)
+        model = RunGapSurfacesModel(tau_hr=args.tau_hr, grade_form=args.grade_form)
     elif args.kind == "run":
         model = RunGapModel(tau_hr=args.tau_hr, grade_form=args.grade_form)
     else:
@@ -180,7 +176,6 @@ def main(argv=None):
                 "Grade factor": report.GRADE_FORM_TEXT[args.grade_form]} if args.kind == "run" else {}),
             "Slow stage": "off" if args.no_slow else "on, threshold p_d fitted" if args.threshold else "on, p_d = 0",
             **({"Fast time constant": "tau(HR) = tau exp(beta_tau (HR - 145) / 10), both ways"} if args.tau_hr else {}),
-            **({"Trail effort factor": "s_t fitted: trail effort P = s_t v f_t(g)"} if joint and args.trail_scale else {}),
             "Uncertainty": f"{args.boot} bootstrap resamples of sessions (seed {args.seed})",
             **({"Held-out HR error by surface": f"{cv_by} bpm RMS"} if cv_by else {}),
         },
