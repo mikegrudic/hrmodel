@@ -394,7 +394,7 @@ def _simulate_every_exp(dt, gap, reset, hr_obs, P, h, k, tau, tau_dn, d, p_d, ta
     return hr, W
 
 
-@pytest.mark.parametrize("tau_dn, beta", [(45.0, 0.0), (90.0, 0.0), (45.0, 0.3), (90.0, -0.2)])
+@pytest.mark.parametrize("tau_dn, beta", [(45.0, 0.0), (90.0, 0.0)])
 def test_kept_exponentials_unchanged_bit_for_bit(tau_dn, beta):
     """Records 1 s apart with runs of other step lengths and pauses: HR and W as before, bit for bit."""
     rng = np.random.default_rng(4)
@@ -407,6 +407,31 @@ def test_kept_exponentials_unchanged_bit_for_bit(tau_dn, beta):
     old = _simulate_every_exp(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, tau_dn, 0.02, 2.0, 700.0, beta)
     new = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 12.0, 45.0, 0.02, 2.0, 700.0, tau_dn, beta_tau=beta)
     assert np.array_equal(old[0], new[0]) and np.array_equal(old[1], new[1])
+
+
+@pytest.mark.parametrize("tau_dn, beta", [(45.0, 0.15), (45.0, 0.3), (90.0, -0.3), (45.0, 1.0), (45.0, -0.5)])
+def test_tau_hr_exponentials_match_libm(tau_dn, beta):
+    """With tau(HR), the Pade form and the series in place of exp give HR within 1e-9 bpm of libm's, the slow
+    stage bit for bit, over HR from about 70 to 195 bpm with pauses and steps of 1 to 7 s, so that both
+    approximations and their libm fallbacks are used."""
+    rng = np.random.default_rng(6)
+    n = 6000
+    t = np.cumsum(np.where(rng.random(n) < 0.8, 1.0, rng.choice([2.0, 3.0, 7.0, 45.0], n)))
+    P = np.repeat(rng.uniform(0.3, 4.5, n), rng.integers(60, 400, n))[:n]
+    hr = np.full(n, np.nan)
+    hr[0] = 70.0
+    s = make_session(t, hr, {})
+    s.hr[s.reset] = rng.uniform(70, 190, s.reset.sum())
+    h = np.full(n, 60.0)
+    old = _simulate_every_exp(s.dt, s.gap, s.reset, s.hr, P, h, 30.0, 45.0, tau_dn, 0.01, 2.0, 700.0, beta)
+    new = simulate(s.dt, s.gap, s.reset, s.hr, P, h, 30.0, 45.0, 0.01, 2.0, 700.0, tau_dn, beta_tau=beta)
+    assert np.max(np.abs(new[0] - old[0])) <= 1e-9 and np.array_equal(new[1], old[1])
+    x, step = old[0][:-1], ~s.reset[1:]  # HR at the start of each step
+    u = -beta * (x - 145.0) / 10.0
+    y = s.dt[1:] / (np.where(np.r_[old[0][1:]] < x, tau_dn, 45.0) * np.exp(-u))
+    assert old[0].min() < 75 and old[0].max() > 185
+    assert np.any(np.abs(u[step]) <= 1) and np.any(np.abs(u[step]) > 1)  # Pade form and libm
+    assert np.any(y[step] < 0.1) and np.any(y[step] >= 0.1)  # series and libm
 
 
 def _steady_curve(g):
