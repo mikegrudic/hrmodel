@@ -95,6 +95,23 @@ class _Problem:
     def h(self, x, i):
         return x[self.hoff[i] : self.hoff[i + 1]][self.sessions[i].seg]
 
+    def centred(self, x, passes=2):
+        """x with each segment's baseline moved to where its median residual is zero (within the baseline's
+        bounds), so a start follows the sessions' own HR level. A segment with no measured HR keeps its value.
+        The second pass takes up what the first leaves: HR does not shift with its baseline while it relaxes from
+        the first measured value."""
+        x = x.copy()
+        theta, b = self.theta(x), self.model.baseline
+        for _ in range(passes):
+            for i, s in enumerate(self.sessions):
+                res = self.model.predict(theta, self.h(x, i), s) - s.hr
+                for k in range(self.nseg[i]):
+                    r = res[(s.seg == k) & np.isfinite(res)]
+                    if len(r):
+                        j = self.hoff[i] + k
+                        x[j] = np.clip(x[j] - np.median(r), b.lo, b.hi)
+        return x
+
     def residuals(self, x):
         theta = self.theta(x)
         out = []
@@ -347,10 +364,11 @@ def fit(
     sessions with positive weight.
 
     robust: soft-L1 loss with scale f_scale (bpm). fix: {name: value} held fixed. start: {name: value}
-    initial values. multistart: also start from every combination of the Param.starts of free parameters
-    not named in start, keeping the lowest cost. Baselines start at model.baseline.x0. workers: processes
-    for the starts; the fit is the same with any number. executor: a SessionPool of these sessions to run the
-    starts on instead of a pool of the call's own (workers is then ignored).
+    initial values; a free parameter not named starts at the model's guess(sessions) for it, else its Param.x0.
+    multistart: also start from every combination of the multistart values (guess's, else Param.starts) of free
+    parameters not named in start, keeping the lowest cost. Baselines start where each segment's median residual
+    is zero. workers: processes for the starts; the fit is the same with any number. executor: a SessionPool of
+    these sessions to run the starts on instead of a pool of the call's own (workers is then ignored).
     """
     _check_pool(executor, sessions)
     index, prob, x0s = _prepare(model, sessions, w, robust, f_scale, stride, fix, start, multistart)
@@ -373,21 +391,22 @@ def _prepare(model, sessions, w, robust, f_scale, stride, fix, start, multistart
         raise ValueError("no session has positive weight")
     fix, start = dict(fix or {}), dict(start or {})
     prob = _Problem(model, [sessions[i] for i in index], w[index], stride, robust, f_scale, fix)
-    base = prob.theta0.copy()
+    guess = model.guess(prob.sessions) if hasattr(model, "guess") else {}
+    base, grid = prob.theta0.copy(), []
     for j in prob.free:
-        base[j] = start.get(model.params[j].name, base[j])
-    grid = [
-        (j, model.params[j].starts) for j in prob.free if model.params[j].starts and model.params[j].name not in start
-    ]
-    if not multistart:
-        grid = []
+        p = model.params[j]
+        g = guess.get(p.name, p.x0)
+        many = g if isinstance(g, tuple) else p.starts
+        base[j] = start.get(p.name, g[len(g) // 2] if isinstance(g, tuple) else g)
+        if multistart and many and p.name not in start:
+            grid.append((j, many))
     nh = int(prob.nseg.sum())
     x0s = []
     for combo in itertools.product(*[s for _, s in grid]):
         th = base.copy()
         for (j, _), v in zip(grid, combo):
             th[j] = v
-        x0s.append(np.r_[th[prob.free], np.full(nh, model.baseline.x0)])
+        x0s.append(prob.centred(np.r_[th[prob.free], np.full(nh, model.baseline.x0)]))
     return index, prob, x0s
 
 

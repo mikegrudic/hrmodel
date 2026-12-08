@@ -1,3 +1,4 @@
+import dataclasses
 import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ from hrmodel.fit import (
     Fit,
     SessionPool,
     _prepare,
+    _rms,
     baselines,
     bootstrap,
     cross_validate,
@@ -87,6 +89,66 @@ def test_parameter_recovery(data, base):
     assert np.allclose(np.concatenate(base.h), data[1], atol=0.3)
     assert base.free == RUN.names and base.n_sessions == 8 and base.ess == 8
     assert np.all(base.rms < 1.0)  # noise sd 0.5
+
+
+def rescaled(sessions, hr=(1.0, 0.0), speed=1.0):
+    """Copies with HR -> hr[0] HR + hr[1] and v -> speed v: the same runs by an athlete with other heart rates and
+    paces."""
+    return [
+        dataclasses.replace(s, hr=hr[0] * s.hr + hr[1], channels={**s.channels, "v": speed * s.channels["v"]})
+        for s in sessions
+    ]
+
+
+@pytest.mark.parametrize(
+    "hr, speed",
+    [((0.5, 0.0), 1.0), ((1.0, -45.0), 1.0), ((1.0, 60.0), 1.0), ((1.3, 0.0), 3.6), ((0.5, 20.0), 0.3)],
+)
+def test_fit_follows_a_rescaling_of_heart_rate_and_speed(data, hr, speed):
+    """HR -> s HR + c and v -> q v leave the fit as good and the grade curve and time constants as they were, with
+    k and d times s / q, p_d times q and the baselines s h + c."""
+    ss, _ = data
+    (s, c), q = hr, speed
+    f0 = fit(RUN, ss, fix={"p_d": TRUE[3]})
+    f = fit(RUN, rescaled(ss, hr, speed), fix={"p_d": q * TRUE[3]})
+    want = f0.theta * np.array([s / q, 1, s / q, q, 1, 1, 1, 1])
+    assert np.allclose(f.theta, want, rtol=1e-3), dict(zip(RUN.names, f.theta / want))
+    assert np.allclose(np.concatenate(f.h), s * np.concatenate(f0.h) + c, atol=0.02 * s)
+    assert np.allclose(f.rms, s * f0.rms, rtol=1e-3)
+
+
+def test_starts_come_from_the_data(data):
+    """No start carries a heart rate or a pace of its own: under HR -> s HR + c and v -> q v the starting k and d
+    go to s / q times theirs, the p_d grid to q times its own, and the baselines to s h + c."""
+    ss, _ = data
+    (s, c), q = (0.5, 20.0), 1.2  # q keeps the p_d grid inside p_d's bounds
+    _, prob, x0s = _prepare(RUN, ss, None, False, 4.0, 5, {}, None, True)
+    _, _, y0s = _prepare(RUN, rescaled(ss, (s, c), q), None, False, 4.0, 5, {}, None, True)
+    assert len(x0s) == len(y0s) == 9  # p_d by tau_w
+    scale = np.array([s / q, 1, s / q, q, 1, 1, 1, 1])
+    for x, y in zip(x0s, y0s):
+        assert np.allclose(y[:8], scale * x[:8], rtol=1e-9)
+        assert np.allclose(y[8:], s * x[8:] + c, atol=0.1)
+    P = np.concatenate([t.channels["v"] * RUN.grade_factor(RUN.x0(), t.channels["g"]) for t in ss])
+    assert sorted({x[3] for x in x0s}) == pytest.approx(np.percentile(P, [5, 50, 95]))
+    res = RUN.predict(prob.theta(x0s[0]), prob.h(x0s[0], 0), ss[0]) - ss[0].hr
+    assert abs(np.nanmedian(res)) < 0.1  # each baseline starts where its session's residuals are centred
+
+
+def test_a_start_given_or_a_model_without_guess_keeps_its_own_values(data):
+    ss, _ = data
+    _, _, x0s = _prepare(RUN, ss, None, False, 4.0, 5, {}, {"k": 3.0, "p_d": 2.0}, True)
+    assert len(x0s) == 3 and all(x[0] == 3.0 and x[3] == 2.0 for x in x0s)  # only tau_w's grid is left
+
+    class Plain(HRModel):
+        name, version, channels = "plain", 1, ("v",)
+        params = (Param("k", 7.0, 0.0, 100.0, starts=(5.0, 9.0)),)
+
+        def predict(self, theta, h, s):
+            return h + theta[0] * s.channels["v"]
+
+    _, _, x0s = _prepare(Plain(), ss, None, False, 4.0, 5, {}, None, True)
+    assert [x[0] for x in x0s] == [5.0, 9.0]
 
 
 def test_zero_one_weights_equal_subset(data):
@@ -774,8 +836,8 @@ def ride_fit(ride_golden):
 @pytest.mark.local
 def test_run_fit_matches_legacy(run_golden, run_fit):
     z, _ = run_golden
-    assert np.allclose(run_fit.theta, z["theta"], rtol=1e-6, atol=0)
-    assert np.allclose(np.concatenate(run_fit.h), z["h"], rtol=1e-6, atol=0)
+    assert np.allclose(run_fit.theta, z["theta"], rtol=1e-4, atol=0)
+    assert np.allclose(np.concatenate(run_fit.h), z["h"], rtol=1e-4, atol=0)
     assert run_fit.cost == pytest.approx(float(z["cost"]), rel=1e-6)
 
 
@@ -790,8 +852,8 @@ def test_run_robust_fit_matches_legacy(run_golden):
 def test_ride_fit_matches_legacy(ride_golden, ride_fit):
     z, _ = ride_golden
     assert ride_fit.names[7] == "tau_dn" and "tau_dn" not in ride_fit.free
-    assert np.allclose(ride_fit.theta[:7], z["theta"], rtol=1e-6, atol=0)
-    assert np.allclose(np.concatenate(ride_fit.h), z["h"], rtol=1e-6, atol=0)
+    assert np.allclose(ride_fit.theta[:7], z["theta"], rtol=1e-4, atol=0)
+    assert np.allclose(np.concatenate(ride_fit.h), z["h"], rtol=1e-4, atol=0)
     assert ride_fit.cost == pytest.approx(float(z["cost"]), rel=1e-6)
 
 
@@ -806,13 +868,14 @@ def test_bootstrap_matches_legacy(run_golden, run_fit, ride_golden, ride_fit):
 @pytest.mark.local
 def test_cross_validation_matches_legacy(run_golden, ride_golden):
     z, ss = run_golden
-    err, _ = cross_validate(RUN, ss)
-    assert np.allclose(err, z["cv_err"], rtol=1e-6, atol=0)
-    err, _ = cross_validate(RunGapModel(curve=lambda g: np.ones_like(g)), ss)
-    assert np.allclose(err, z["cv_err_flat"], rtol=1e-6, atol=0)
+
+    def same(err, ref):  # each held-out residual (bpm; many are near zero), and their rms
+        return np.allclose(err, ref, rtol=1e-4, atol=0.01) and _rms(err) == pytest.approx(_rms(ref), rel=1e-4)
+
+    assert same(cross_validate(RUN, ss)[0], z["cv_err"])
+    assert same(cross_validate(RunGapModel(curve=lambda g: np.ones_like(g)), ss)[0], z["cv_err_flat"])
     z, ss = ride_golden
-    err, _ = cross_validate(RIDE_LEGACY, ss)
-    assert np.allclose(err, z["cv_err"], rtol=1e-6, atol=0)
+    assert same(cross_validate(RIDE_LEGACY, ss)[0], z["cv_err"])
 
 
 @pytest.mark.local

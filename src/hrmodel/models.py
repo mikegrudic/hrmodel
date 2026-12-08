@@ -53,6 +53,8 @@ class HRModel:
                              (n, s.n_seg), the latter with respect to each segment's baseline
         absent(sessions) -> {name: value}  parameters no data in sessions determine, and where to hold them;
                              cross-validation holds them in a fold whose training lacks those data
+        guess(sessions) -> {name: value}  starting values computed from the sessions, used in place of Param.x0;
+                             a tuple of values is a multistart grid, used in place of Param.starts
     """
 
     name = ""
@@ -315,6 +317,46 @@ def _beta(model, theta):
     return theta[-1] if getattr(model, "tau_hr", False) else 0.0
 
 
+P_D_PERCENTILES = (5, 50, 95)  # of the effort above zero: where a fitted threshold p_d starts
+
+
+def spread(x):
+    """The 10-90 % range of x's finite values; 0 when it has none."""
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    return float(np.percentile(x, 90) - np.percentile(x, 10)) if len(x) else 0.0
+
+
+def scale_guess(model, sessions, effort):
+    """Starting values that carry the sessions' own HR and effort scales, so that a fit does not depend on the
+    level or units of either. effort(s) is a session's effort per sample at the model's start parameters.
+
+    k: the median over sessions of HR spread over effort spread (spread()). d: that k over tau_w's start, the
+    slow stage then matching the fast one at steady state. p_d: the P_D_PERCENTILES of the effort above zero, as
+    its multistart grid. beta_tau: 4 over the median HR spread, tau changing 1.5-fold across it. Each is kept within
+    its parameter's bounds; one the sessions do not give is left out, and Param.x0 stands."""
+    by = {p.name: p for p in model.params}
+    P = [np.asarray(effort(s), float) for s in sessions]
+    hr, ef = np.array([spread(s.hr) for s in sessions]), np.array([spread(x) for x in P])
+    ok = (hr > 0) & (ef > 0)
+    out = {}
+    if ok.any():
+        out["k"] = float(np.median(hr[ok] / ef[ok]))
+        out["d"] = out["k"] / by["tau_w"].x0
+        out["beta_tau"] = 4.0 / float(np.median(hr[ok]))
+    above = np.concatenate(P) if P else np.zeros(0)
+    above = above[above > 0]
+    if len(above):
+        out["p_d"] = tuple(float(q) for q in np.percentile(above, P_D_PERCENTILES))
+
+    def inside(name, v):
+        return float(np.clip(v, by[name].lo, by[name].hi))
+
+    return {
+        n: tuple(inside(n, x) for x in v) if isinstance(v, tuple) else inside(n, v) for n, v in out.items() if n in by
+    }
+
+
 def _grade_f_grad(a, b, c, grade_pct, form="quad", floor=GRADE_FLOOR):
     """(d/da, d/db, d/dc) of grade_f, 0 where the floor holds it."""
     g = np.asarray(grade_pct, float)
@@ -394,6 +436,10 @@ class RunGapModel(HRModel):
             return quad_f(theta[5], theta[6], theta[7], grade_pct)
         return grade_f(theta[5], theta[6], theta[7], grade_pct, self.grade_form)
 
+    def guess(self, sessions):
+        th = self.x0()
+        return scale_guess(self, sessions, lambda s: s.channels["v"] * self.grade_factor(th, s.channels["g"]))
+
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
         P = s.channels["v"] * self.grade_factor(theta, s.channels["g"])
@@ -465,6 +511,10 @@ class RunGapSurfacesModel(HRModel):
         if self.grade_form == "quad":
             return quad_f(theta[j], theta[j + 1], theta[j + 2], grade_pct)
         return grade_f(theta[j], theta[j + 1], theta[j + 2], grade_pct, self.grade_form)
+
+    def guess(self, sessions):
+        th = self.x0()  # both surfaces start on the same curve
+        return scale_guess(self, sessions, lambda s: s.channels["v"] * self.grade_factor(th, s.channels["g"]))
 
     def delta(self, theta, surface="trail"):
         """What HR_eq gains on a surface: delta_t on trail with trail_delta, else 0."""
@@ -574,6 +624,10 @@ class RidePowerModel(HRModel):
 
     def power(self, theta, s):
         return (s.channels["w"] + cadence_watts(theta[5], theta[6], s.channels["cad"], self.cad_form)) / 100.0
+
+    def guess(self, sessions):
+        th = self.x0()
+        return scale_guess(self, sessions, lambda s: self.power(th, s))
 
     def predict(self, theta, h, s):
         k, tau, d, p_d, tau_w = theta[:5]
