@@ -52,6 +52,18 @@ $$
 | $\tau_w$ | time constant of the slow stage, s |
 | $\tau_\mathrm{eff}$ | fast time constant, s (below) |
 
+By default $p_d$ is held at 0 (the CLI without `--threshold`), and the slow stage is a plain leaky integral
+of the effort:
+
+$$
+\frac{d}{dt} W = P - \frac{W}{\tau_w}
+$$
+
+The $\max$ then has nothing to do: a run's effort is never negative, and a ride's only for moments of slow
+pedaling at almost no power, where the cadence term takes $P$ below zero and the clip still applies. With
+one fast time constant, HR is then linear in the effort: $P$ passed through two exponential filters. The
+$\max$ matters when the threshold is fitted, where it keeps effort below $p_d$ from draining the slow stage.
+
 Under a constant effort, $W$ settles at $\tau_w \max(0, P - p_d)$ and HR at
 
 $$
