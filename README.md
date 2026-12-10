@@ -349,6 +349,22 @@ $$
 It is returned as Gaussian draws, clipped to the bounds. The typical baseline gets the same treatment,
 through the median's influence function.
 
+**Block jackknife** (Python, `hrmodel.fit.block_jackknife`). The same for a fit of one session, where there
+is no session to delete: the session is cut into equal blocks of about 5 minutes, and each block with a
+measured heart rate is deleted in turn. The baselines are parameters like the others, so $A_b$ is the block's
+rows of every free column that is off its bound:
+
+$$
+\delta x_b = \Big( \sum_{c \ne b} A_c^\top A_c \Big)^{-1} A_b^\top r_b,
+\qquad
+\mathrm{Cov}(x) = \frac{B-1}{B} \sum_b \left(\delta x_b - \overline{\delta x}\right) \left(\delta x_b - \overline{\delta x}\right)^\top
+$$
+
+Blocks have to be long against the time a session's residuals stay correlated, about a minute in real
+runs; shorter blocks make the spread too small. With $B$ blocks the spread is itself uncertain by about
+$1 / \sqrt{2 (B - 1)}$. It is for fits that free only what one session determines, such as its gain and
+baseline with the time constants and the grade curve held.
+
 ### Held-out error
 
 Three-fold cross-validation over sessions, ordered oldest first:
@@ -604,7 +620,7 @@ The engine is importable on its own.
 |---|---|
 | `hrmodel.sessions` | Loading and cleaning (`load_run`, `load_ride`), selecting (`summarize`, `select`), sessions from arrays (`make_session`), segment baselines (`split_segments`) |
 | `hrmodel.models` | `RunGapModel`, `RunGapSurfacesModel`, `RidePowerModel`; the grade factor (`grade_f`); the stepping kernel (`simulate`); the contract for a model of your own (`HRModel`, `check_model`, `load_model`) |
-| `hrmodel.fit` | Weighted fits (`fit`, `baselines`, `kernel_weights`), ensembles (`bootstrap`, `jackknife`), `cross_validate`, `rolling` fits over a grid of dates, `grade_curve_table`, and `Fit.save` / `Fit.load` |
+| `hrmodel.fit` | Weighted fits (`fit`, `baselines`, `kernel_weights`), ensembles (`bootstrap`, `jackknife`, `block_jackknife`), `cross_validate`, `rolling` fits over a grid of dates, `grade_curve_table`, and `Fit.save` / `Fit.load` |
 
     from pathlib import Path
 

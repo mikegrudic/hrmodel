@@ -13,6 +13,7 @@ from hrmodel.fit import (
     _prepare,
     _rms,
     baselines,
+    block_jackknife,
     bootstrap,
     cross_validate,
     fit,
@@ -891,3 +892,67 @@ def test_grade_table_matches_legacy(run_golden):
     assert np.allclose(mine, z["table_full"], rtol=1e-6, atol=0)
     # the file write_table produced, at its printed precision
     assert np.all(np.abs(mine - z["table"][:, :3]) <= 0.5e-4 + 1e-12)
+
+
+def one_run(seed=0, minutes=60, phi=0.97, noise=2.0):
+    """A run with noise correlated over about half a minute, to fit alone."""
+    (s,), _ = synth_runs(1, seed, minutes=minutes, noise=noise, phi=phi)
+    return s
+
+
+OWN = {n: v for n, v in zip(RUN.names, TRUE) if n not in ("k", "d")}  # a run's own gain and slow stage
+
+
+def test_block_jackknife_matches_delete_one_block_refits():
+    s = one_run()
+    f = fit(RUN, [s], fix=OWN)
+    ens = block_jackknife(f, block_s=300.0, n_draws=4000)
+    assert ens.method == "block jackknife" and ens.n_sessions == 1 and ens.h_typ_hat == pytest.approx(f.h[0][0])
+    n = 12  # an hour in blocks of 5 minutes
+    exact = []
+    for b in range(n):
+        gone = dataclasses.replace(s, hr=np.where((s.t >= 300 * b) & (s.t < 300 * (b + 1)), np.nan, s.hr))
+        gone.hr[0] = s.hr[0]  # the state still starts where it did
+        fb = fit(RUN, [gone], fix=OWN, start=dict(zip(RUN.names, f.theta)), multistart=False)
+        exact.append([fb.theta[0], fb.theta[2], fb.h[0][0]])
+    sd = np.sqrt((n - 1) / n * np.sum((np.array(exact) - np.mean(exact, 0)) ** 2, 0))
+    got = np.array([ens.draws[:, 0].std(), ens.draws[:, 2].std(), ens.h_typ.std()])
+    assert np.allclose(got, sd, rtol=0.12)
+    held = [j for j, name in enumerate(RUN.names) if name in OWN]
+    assert np.all(ens.draws[:, held] == f.theta[held])  # held parameters carry no spread
+    assert abs(np.mean(ens.draws[:, 0]) - f.theta[0]) < 0.1 * got[0]
+
+
+def test_block_jackknife_covers_the_truth_under_correlated_noise():
+    """Over simulated copies of a run, the estimates' real scatter against the spread the block jackknife gives:
+    blocks of 5 minutes hold noise correlated over half a minute, where the least-squares covariance is far too
+    small."""
+    est, sds = [], []
+    for seed in range(24):
+        f = fit(RUN, [one_run(seed, minutes=75)], fix=OWN, start={"k": TRUE[0], "d": TRUE[2]}, multistart=False)
+        ens = block_jackknife(f)
+        est.append([f.theta[0], f.theta[2]])
+        sds.append([ens.draws[:, 0].std(), ens.draws[:, 2].std()])
+    ratio = np.median(sds, 0) / np.std(est, 0)
+    assert np.all((ratio > 0.6) & (ratio < 1.5)), ratio
+
+
+def test_block_jackknife_refusals_and_bounds(data):
+    with pytest.raises(ValueError, match="one session"):
+        block_jackknife(fit(RUN, data[0][:2], fix=NO_SLOW, multistart=False))
+    s = one_run(minutes=30)
+    f = fit(RUN, [s], fix=OWN)
+    with pytest.raises(ValueError, match="block_s must be positive"):
+        block_jackknife(f, block_s=0)
+    assert block_jackknife(f, block_s=1e6).draws[:, 0].std() > 0  # never fewer than two blocks
+    quiet = dataclasses.replace(s, hr=np.where(s.t < 800, s.hr, np.nan))  # heart rate in the first of two blocks
+    with pytest.raises(ValueError, match="at least two blocks"):
+        block_jackknife(fit(RUN, [quiet], fix=OWN), block_s=900.0)
+    with pytest.raises(ValueError, match="made in this process"):
+        block_jackknife(dataclasses.replace(f, _sol=None))  # as a fit loaded from disk
+    # a parameter on its bound gets no spread: here heart rate that sags with effort, which d >= 0 cannot follow
+    sag = dataclasses.replace(s, hr=RUN.predict(np.r_[TRUE[:2], -0.01, TRUE[3:]], np.full(len(s.t), 100.0), s))
+    fz = fit(RUN, [sag], fix=OWN)
+    ens = block_jackknife(fz)
+    assert fz.theta[2] < 1e-9 and np.ptp(ens.draws[:, 2]) == 0.0 and ens.draws[:, 0].std() > 0
+

@@ -199,7 +199,7 @@ class Ensemble:
     theta_hat: np.ndarray  # (P,)
     draws: np.ndarray  # (K, P)
     names: tuple[str, ...]
-    method: str  # "bootstrap" or "jackknife"
+    method: str  # "bootstrap", "jackknife" or "block jackknife"
     n_sessions: int
     h_typ_hat: float = np.nan
     h_typ: np.ndarray | None = None  # (K,)
@@ -669,6 +669,71 @@ def _median_drop(h, w, owner, n, m):
     return -np.bincount(owner, w * np.sign(h - m), minlength=n) / (2 * dens * W)
 
 
+def _linearized(prob, sol):
+    """(Jacobian, residuals) of a solved problem as a linear least-squares problem around the solution."""
+    J = sol.jac.toarray() if issparse(sol.jac) else np.asarray(sol.jac)
+    r = np.array(sol.fun, float)
+    if prob.robust:  # scipy returns the Jacobian already scaled for the loss; scale the residuals to match
+        z = (r / prob.f_scale) ** 2
+        w = prob.w_row if not prob.unit else 1.0
+        rho1 = w * (1 + z) ** -0.5
+        rho2 = w * -0.5 * (1 + z) ** -1.5 / prob.f_scale**2
+        js = np.maximum(rho1 + 2 * rho2 * r**2, np.finfo(float).eps)
+        r = rho1 / np.sqrt(js) * r
+    return J, r
+
+
+BLOCK_S = 300.0  # block_jackknife's blocks: long against the minute or so a session's residuals stay correlated
+
+
+def block_jackknife(fitted, block_s=BLOCK_S, n_draws=200, seed=0):
+    """Linearized delete-one-block jackknife within a session, from the fit's Jacobian and residuals; no refits.
+    The uncertainty of a fit of one session, where jackknife() has no session to delete.
+
+    The session is cut into equal blocks of about block_s seconds (at least two), and each block with a measured
+    heart rate is deleted in turn; the baselines are parameters like the others. The covariance of (theta,
+    baselines) is represented by n_draws Gaussian draws, clipped to the bounds; Ensemble.h_typ is the session's
+    baseline (the mean over its segments) under each draw. Parameters held fixed or sitting on a bound get no
+    spread. Residuals correlated over longer than a block make the spread too small, and with B blocks it is
+    itself uncertain by about 1 / sqrt(2 (B - 1))."""
+    prob, sol = fitted._prob, fitted._sol
+    if sol is None:
+        raise ValueError("block_jackknife needs a fit made in this process; the Jacobian is not saved")
+    if len(prob.sessions) != 1:
+        raise ValueError(f"block_jackknife takes a fit of one session, not {len(prob.sessions)}; see jackknife()")
+    if not block_s > 0:
+        raise ValueError(f"block_s must be positive, not {block_s!r}")
+    J, r = _linearized(prob, sol)
+    t = prob.sessions[0].t[:: prob.stride]
+    span = float(t[-1] - t[0])
+    n_blocks = max(2, round(span / block_s))
+    blk = np.minimum((n_blocks * (t - t[0]) / max(span, 1e-9)).astype(int), n_blocks - 1)
+    cols = [c for c in range(J.shape[1]) if sol.active_mask[c] == 0]
+    A = J[:, cols]
+    H = A.T @ A
+    U = []
+    for b in range(n_blocks):
+        Ab = A[blk == b]
+        if np.any(Ab):  # else no measured heart rate in the block: nothing to delete
+            U.append(np.linalg.lstsq(H - Ab.T @ Ab, Ab.T @ r[blk == b], rcond=None)[0])
+    n = len(U)
+    if n < 2:
+        raise ValueError("block_jackknife needs measured heart rate in at least two blocks")
+    U = np.array(U)
+    D = np.zeros((n_draws, J.shape[1]))
+    D[:, cols] = np.sqrt((n - 1) / n) * np.random.default_rng(seed).standard_normal((n_draws, n)) @ (U - U.mean(0))
+    model = prob.model
+    draws = np.tile(fitted.theta, (n_draws, 1))
+    for c in range(prob.nf):
+        if c in cols:
+            p = model.params[prob.free[c]]
+            draws[:, prob.free[c]] = np.clip(fitted.theta[prob.free[c]] + D[:, c], p.lo, p.hi)
+    h = np.clip(fitted.h[0] + D[:, prob.nf :], model.baseline.lo, model.baseline.hi)
+    return Ensemble(
+        fitted.theta.copy(), draws, fitted.names, "block jackknife", 1, float(np.mean(fitted.h[0])), h.mean(1)
+    )
+
+
 def jackknife(fitted, n_draws=200, seed=0, groups=None):
     """Linearized delete-one-session jackknife from the fit's Jacobian and residuals; no refits.
 
@@ -682,16 +747,8 @@ def jackknife(fitted, n_draws=200, seed=0, groups=None):
         raise ValueError("jackknife needs a fit made in this process; the Jacobian is not saved")
     n = len(prob.sessions)
     if n < 2:
-        raise ValueError("jackknife needs at least two sessions")
-    J = sol.jac.toarray() if issparse(sol.jac) else np.asarray(sol.jac)
-    r = np.array(sol.fun, float)
-    if prob.robust:  # scipy returns the Jacobian already scaled for the loss; scale the residuals to match
-        z = (r / prob.f_scale) ** 2
-        w = prob.w_row if not prob.unit else 1.0
-        rho1 = w * (1 + z) ** -0.5
-        rho2 = w * -0.5 * (1 + z) ** -1.5 / prob.f_scale**2
-        js = np.maximum(rho1 + 2 * rho2 * r**2, np.finfo(float).eps)
-        r = rho1 / np.sqrt(js) * r
+        raise ValueError("jackknife needs at least two sessions; block_jackknife() takes a fit of one")
+    J, r = _linearized(prob, sol)
     cols = [c for c in range(prob.nf) if sol.active_mask[c] == 0]
     H = np.zeros((len(cols), len(cols)))
     blocks = []
