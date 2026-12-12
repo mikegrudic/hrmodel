@@ -122,20 +122,20 @@ Variants:
 ### Effort: rides
 
 $$
-P = \frac{p + C(\omega)}{100\ \mathrm{W}}
+P = \frac{p + C(\nu)}{100\ \mathrm{W}}
 $$
 
-$p$ is the power (W), $\omega$ the cadence (rpm), and $C$ the watts-equivalent of pedaling at $\omega$
-rather than at $\omega_0 = 80$ rpm:
+$p$ is the power (W), $\nu$ the cadence (rpm), and $C$ the watts-equivalent of pedaling at $\nu$
+rather than at $\nu_0 = 80$ rpm:
 
-| `--cad-form` | $C(\omega)$, W |
+| `--cad-form` | $C(\nu)$, W |
 |---|---|
-| `linear` (default) | $c_\mathrm{cad} (\omega - \omega_0)$ |
-| `quad` | $c_\mathrm{cad} (\omega - \omega_0) + c_\mathrm{cad2} (\omega - \omega_0)^2$ |
-| `cubic` | $c_\mathrm{cad} \frac{\omega_0}{3} \left( (\omega / \omega_0)^3 - 1 \right)$ |
+| `linear` (default) | $c_\mathrm{cad} (\nu - \nu_0)$ |
+| `quad` | $c_\mathrm{cad} (\nu - \nu_0) + c_\mathrm{cad2} (\nu - \nu_0)^2$ |
+| `cubic` | $c_\mathrm{cad} \frac{\nu_0}{3} \left( (\nu / \nu_0)^3 - 1 \right)$ |
 | `none` | 0 |
 
-In every form $c_\mathrm{cad}$ is the slope at $\omega_0$, and $C = 0$ while coasting ($\omega = 0$). The
+In every form $c_\mathrm{cad}$ is the slope at $\nu_0$, and $C = 0$ while coasting ($\nu = 0$). The
 cubic form is internal work growing as cadence cubed.
 
 ### Inputs from the FIT file
@@ -156,7 +156,7 @@ Runs:
 
 Rides:
 
-- **Power** $p_i$ (W) and **cadence** $\omega_i$ (rpm): `power` and `cadence`, 0 where missing.
+- **Power** $p_i$ (W) and **cadence** $\nu_i$ (rpm): `power` and `cadence`, 0 where missing.
 - **HR**: `heart_rate`, without readings below 40 bpm and without stretches where it stays identical for
   more than 90 s (a stuck strap).
 - The ride ends at the last record where the mean power over the surrounding 30 records exceeds 50 W.
